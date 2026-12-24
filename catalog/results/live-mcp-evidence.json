@@ -1,0 +1,164 @@
+{
+  "url": "http://127.0.0.1:53125/mcp",
+  "captured_at": "2026-12-17T17:14:15",
+  "initialize": {
+    "http": 200,
+    "serverInfo": {
+      "name": "gp8-m25-mcp",
+      "title": "GP8 Hand MCP",
+      "version": "0.10.1"
+    }
+  },
+  "tools_list": {
+    "http": 200,
+    "count": 17,
+    "names": [
+      "gp8_get_score_summary",
+      "gp8_read_bars",
+      "gp8_get_changes",
+      "gp8_ping",
+      "gp8_list_windows",
+      "gp8_dump_tree",
+      "gp8_status",
+      "gp8_stack_state",
+      "gp8_get_cursor_state",
+      "gp8_version_gate",
+      "gp8_get_document_state",
+      "gp8_apply_edits",
+      "gp8_undo",
+      "gp8_redo",
+      "gp8_backup",
+      "gp8_list_capabilities",
+      "gp8_describe_capability"
+    ]
+  },
+  "apply_edits_enums": {
+    "edits_op": [
+      "set_fret",
+      "set_note",
+      "add_note",
+      "delete_note",
+      "replace_note",
+      "set_rhythm",
+      "set_dots",
+      "add_drum",
+      "add_midi"
+    ],
+    "structure_ops_op": [
+      "create_beat",
+      "remove_beat"
+    ]
+  },
+  "catalog_tool_annotations": {
+    "gp8_list_capabilities": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "gp8_describe_capability": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  "list_default": {
+    "isError": false,
+    "ok": true,
+    "count": 11,
+    "ids": [
+      "set_fret",
+      "set_note",
+      "add_note",
+      "delete_note",
+      "replace_note",
+      "set_rhythm",
+      "set_dots",
+      "add_drum",
+      "add_midi",
+      "create_beat",
+      "remove_beat"
+    ]
+  },
+  "list_category_note": {
+    "count": 5
+  },
+  "describe_add_midi": {
+    "isError": false,
+    "ok": true,
+    "id": "add_midi",
+    "implemented": true,
+    "binding": {
+      "mcp_tool": "gp8_apply_edits",
+      "array": "edits",
+      "op": "add_midi",
+      "pipe_token": "addmidi",
+      "dll_kind": 8,
+      "dll_ref": "Gp8HandM25.cpp EditPlan.kind=8 (computeLeftFingering + Score::setStringedNote)",
+      "note": "table-driven edits[] entry; see gp8_apply_edits description"
+    },
+    "keys": [
+      "applicable_track_types",
+      "binding",
+      "capability",
+      "capability_id",
+      "catalog_version",
+      "category",
+      "clear_mode",
+      "examples",
+      "executable",
+      "id",
+      "implemented",
+      "known_quirks",
+      "mutual_exclusions",
+      "ok",
+      "params",
+      "readback_fields",
+      "requires_existing_beat",
+      "response_fields"
+    ]
+  },
+  "describe_unknown": {
+    "isError": true,
+    "ok": false,
+    "error": "unknown_capability"
+  },
+  "describe_planned_bend": {
+    "isError": false,
+    "ok": true,
+    "implemented": false,
+    "executable": false,
+    "binding": null
+  },
+  "reject_bend": {
+    "rpc_error": {
+      "code": -32602,
+      "message": "Invalid params: edits[0]: op 'bend' is not registered in the capability catalog (registered edits ops: add_drum, add_midi, add_note, delete_note, replace_note, set_dots, set_fret, set_note, set_rhythm)"
+    }
+  },
+  "reject_seh": {
+    "rpc_error": {
+      "code": -32602,
+      "message": "Invalid params: edits[0]: op 'seh' is not registered in the capability catalog (registered edits ops: add_drum, add_midi, add_note, delete_note, replace_note, set_dots, set_fret, set_note, set_rhythm)"
+    }
+  },
+  "reject_seh_after_end": {
+    "rpc_error": {
+      "code": -32602,
+      "message": "Invalid params: edits[0]: op 'seh_after_end' is not registered in the capability catalog (registered edits ops: add_drum, add_midi, add_note, delete_note, replace_note, set_dots, set_fret, set_note, set_rhythm)"
+    }
+  },
+  "reject_sleep_structure": {
+    "rpc_error": {
+      "code": -32602,
+      "message": "Invalid params: structure_ops[0]: op 'sleep' is not registered in the capability catalog (registered structure_ops ops: create_beat, remove_beat)"
+    }
+  },
+  "list_unknown_arg": {
+    "rpc_error": {
+      "code": -32602,
+      "message": "Invalid params: unknown argument(s) for gp8_list_capabilities: bogus"
+    }
+  }
+}

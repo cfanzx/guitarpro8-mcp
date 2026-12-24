@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gp8.local/schemas/capability-registry-v1.json",
+  "title": "GP8 capability registry v1",
+  "description": "机器可用的目录注册表 schema。注册表 capabilities.registry.json 是唯一真相源（SSOT）：list/describe 的描述、verify_args 的参数校验、MCP 工具 schema 的 op 枚举都由它驱动。",
+  "type": "object",
+  "required": [
+    "schema_version", "catalog_version", "name", "generated", "baseline",
+    "conventions", "categories", "capabilities", "planned"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"type": "string", "const": "1.0"},
+    "catalog_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "name": {"type": "string"},
+    "generated": {"type": "string"},
+    "baseline": {
+      "type": "object",
+      "required": ["mcp_server", "mcp_server_version", "mcp_server_sha256", "dll_version", "dll_abi", "report"],
+      "additionalProperties": true,
+      "properties": {
+        "mcp_server": {"type": "string"},
+        "mcp_server_version": {"type": "string"},
+        "mcp_server_sha256": {"type": "string"},
+        "dll_version": {"type": "string"},
+        "dll_abi": {"type": "string"},
+        "report": {"type": "string"},
+        "note": {"type": "string"}
+      }
+    },
+    "conventions": {"type": "object", "additionalProperties": true},
+    "categories": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "title"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+          "title": {"type": "string"},
+          "description": {"type": "string"}
+        }
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/capability"}
+    },
+    "planned": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/capability"}
+    },
+    "workflow_tools": {
+      "type": "array",
+      "description": "Non-edit MCP workflow tools (save/attach/open/reopen/track meta) that are not gp8_apply_edits ops.",
+      "items": {
+        "type": "object",
+        "required": ["id", "mcp_tool", "title", "description"],
+        "additionalProperties": true,
+        "properties": {
+          "id": {"type": "string"},
+          "mcp_tool": {"type": "string"},
+          "title": {"type": "string"},
+          "description": {"type": "string"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "clear_mode": {
+      "type": "object",
+      "required": ["kind", "how"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["overwrite", "delete", "replace", "self", "set_zero", "remove", "unknown"]
+        },
+        "how": {"type": "string"},
+        "op": {"type": "string", "description": "用于清除的已注册能力/参数（如 set_dots dots=0）。"}
+      }
+    },
+    "mutual_exclusion": {
+      "type": "object",
+      "required": ["kind", "reason"],
+      "additionalProperties": true,
+      "properties": {
+        "kind": {"type": "string"},
+        "fields": {"type": "array", "items": {"type": "string"}},
+        "with": {"type": "string"},
+        "scope": {"type": "string"},
+        "reason": {"type": "string"}
+      }
+    },
+    "binding": {
+      "type": "object",
+      "required": ["mcp_tool", "array", "op", "pipe_token"],
+      "additionalProperties": false,
+      "properties": {
+        "mcp_tool": {"type": "string", "const": "gp8_apply_edits"},
+        "array": {"type": "string", "enum": ["edits", "structure_ops"]},
+        "op": {"type": "string"},
+        "pipe_token": {"type": "string"},
+        "dll_kind": {"type": ["integer", "null"]},
+        "dll_ref": {"type": "string"},
+        "note": {"type": "string"}
+      }
+    },
+    "param": {
+      "type": "object",
+      "required": ["name", "type", "required", "description"],
+      "additionalProperties": true,
+      "properties": {
+        "name": {"type": "string"},
+        "type": {"type": "string", "enum": ["integer", "string", "number", "boolean", "array", "object"]},
+        "required": {"type": "boolean"},
+        "minimum": {"type": "number"},
+        "maximum": {"type": "number"},
+        "enum": {"type": "array"},
+        "default": {},
+        "unit": {"type": "string"},
+        "description": {"type": "string"},
+        "items": {"type": "object"},
+        "minItems": {"type": "integer"},
+        "maxItems": {"type": "integer"}
+      }
+    },
+    "param_constraint": {
+      "type": "object",
+      "required": ["kind", "fields"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"type": "string", "enum": ["one_of_required", "forbidden_if_present"]},
+        "fields": {"type": "array", "items": {"type": "string"}},
+        "description": {"type": "string"}
+      }
+    },
+    "example": {
+      "type": "object",
+      "required": ["title", "args", "expect"],
+      "additionalProperties": false,
+      "properties": {
+        "title": {"type": "string"},
+        "args": {"type": "object"},
+        "expect": {"type": "object", "additionalProperties": true}
+      }
+    },
+    "test_ref": {
+      "type": "object",
+      "required": ["file", "name"],
+      "additionalProperties": false,
+      "properties": {
+        "file": {"type": "string"},
+        "name": {"type": "string"},
+        "kind": {"type": "string", "enum": ["unit", "static", "integration", "manual"]}
+      }
+    },
+    "capability": {
+      "type": "object",
+      "required": [
+        "id", "category", "title", "summary", "implemented", "status", "executable",
+        "version", "target_level", "applicable_track_types", "requires_existing_beat",
+        "params", "clear_mode", "mutual_exclusions", "readback_fields", "response_fields",
+        "known_quirks", "binding", "examples", "tests"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "category": {"type": "string"},
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "implemented": {"type": "boolean"},
+        "status": {"type": "string", "enum": ["implemented", "planned"]},
+        "executable": {"type": "boolean"},
+        "version": {"type": "string"},
+        "target_level": {"type": "string", "enum": ["note", "beat", "bar"]},
+        "applicable_track_types": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": ["guitar", "bass", "piano", "vocal", "drum", "other_pitched", "unpitched", "any"]
+          }
+        },
+        "requires_existing_beat": {"type": "boolean"},
+        "params": {"type": "array", "items": {"$ref": "#/$defs/param"}},
+        "param_constraints": {"type": "array", "items": {"$ref": "#/$defs/param_constraint"}},
+        "tolerated_extra_fields": {"type": "array", "items": {"type": "string"}},
+        "clear_mode": {"$ref": "#/$defs/clear_mode"},
+        "mutual_exclusions": {"type": "array", "items": {"$ref": "#/$defs/mutual_exclusion"}},
+        "readback_fields": {"type": "array", "items": {"type": "string"}},
+        "response_fields": {"type": "array", "items": {"type": "string"}},
+        "known_quirks": {"type": "array", "items": {"type": "string"}},
+        "binding": {
+          "type": ["object", "null"],
+          "oneOf": [
+            {"$ref": "#/$defs/binding"},
+            {"type": "null"}
+          ]
+        },
+        "examples": {"type": "array", "items": {"$ref": "#/$defs/example"}},
+        "tests": {"type": "array", "items": {"$ref": "#/$defs/test_ref"}},
+        "planned_note": {"type": "string"},
+        "future_implementation": {"type": "string", "description": "planned 技巧专用：未来接入方式/需要补齐的实现步骤（不表示已实现）。"},
+        "future_function": {"type": "string", "description": "planned 技巧专用：未来负责的 GP8 函数/命令/vtable（模块 + RVA/签名）。"},
+        "source_rva": {"type": "array", "items": {"type": "string", "pattern": "^0x[0-9A-Fa-f]+$"}, "description": "planned 技巧专用：GPCore RVA 列表（0x 十六进制）。"},
+        "blocker": {"type": "string", "description": "planned 技巧专用：当前阻塞原因/待校准参数。"},
+        "references": {"type": "array", "items": {"type": "string"}, "description": "planned 技巧专用：依据的盘点/报告/清单章节。"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"implemented": {"const": true}}, "required": ["implemented"]},
+          "then": {
+            "properties": {
+              "status": {"const": "implemented"},
+              "executable": {"const": true},
+              "binding": {"type": "object"},
+              "tests": {"minItems": 1},
+              "examples": {"minItems": 1}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"implemented": {"const": false}}, "required": ["implemented"]},
+          "then": {
+            "properties": {
+              "status": {"const": "planned"},
+              "executable": {"const": false},
+              "binding": {"type": "null"},
+              "tests": {"maxItems": 0},
+              "examples": {"maxItems": 0},
+              "planned_note": {"type": "string"}
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "implemented": {"const": false},
+              "category": {"const": "technique"}
+            },
+            "required": ["implemented", "category"]
+          },
+          "then": {
+            "required": [
+              "future_implementation", "future_function", "source_rva", "blocker",
+              "references", "planned_note"
+            ],
+            "properties": {
+              "source_rva": {"minItems": 1},
+              "references": {"minItems": 1},
+              "params": {"minItems": 1}
+            }
+          }
+        }
+      ]
+    }
+  }
+}

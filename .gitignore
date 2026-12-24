@@ -1,0 +1,39 @@
+# GP8 hand/m25 local repository (pure local git; no remote)
+# ---- runtime / scratch / backups ----
+backups/
+logs/
+*.log
+*.jsonl
+mcp/p0b-session.json
+mcp/*.pid
+mcp/mcp-server.json
+mcp/*.bak-*
+work/
+approval/
+# ---- build outputs / binaries ----
+*.dll
+*.obj
+*.exp
+*.lib
+*.pdb
+*.exe
+__pycache__/
+*.pyc
+*.pyo
+# ---- temporary score copies (fixtures keep their small input files) ----
+*.gp
+!fixtures/*.gp
+!fixtures/**/*.gp
+tests/**/raw-*.json
+tests/**/raw-*/
+tests/_work/
+# ---- large reverse-engineering projects / binary databases ----
+*.rep/
+*.gpr
+research/**/_work/
+research/**/backup/
+research/**/proj-copy/
+research/**/*proj-copy*/
+research/**/*.rep/
+research/**/*.gbf
+research/**/*.gpr

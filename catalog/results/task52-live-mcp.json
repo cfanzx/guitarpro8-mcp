@@ -1,0 +1,126 @@
+{
+  "captured_at": "2026-12-17T17:25:20",
+  "url": "http://127.0.0.1:53125/mcp",
+  "initialize": {
+    "http": 200,
+    "serverInfo": {
+      "name": "gp8-m25-mcp",
+      "title": "GP8 Hand MCP",
+      "version": "0.10.2"
+    },
+    "instructions_len": 4458,
+    "instructions_has": {
+      "m25-0.8.0": true,
+      "tempoAutomations": true,
+      "bar_duration_mismatch": true,
+      "cursorPosition": true
+    }
+  },
+  "tools_list": {
+    "count": 17,
+    "names": [
+      "gp8_get_score_summary",
+      "gp8_read_bars",
+      "gp8_get_changes",
+      "gp8_ping",
+      "gp8_list_windows",
+      "gp8_dump_tree",
+      "gp8_status",
+      "gp8_stack_state",
+      "gp8_get_cursor_state",
+      "gp8_version_gate",
+      "gp8_get_document_state",
+      "gp8_apply_edits",
+      "gp8_undo",
+      "gp8_redo",
+      "gp8_backup",
+      "gp8_list_capabilities",
+      "gp8_describe_capability"
+    ]
+  },
+  "description_checks": {
+    "gp8_get_score_summary": {
+      "len": 1136,
+      "keywords": {
+        "tempoAutomations": true,
+        "timeSignature": true,
+        "keySignature": true,
+        "section": true,
+        "barDurationMismatch": true,
+        "rev3": true
+      }
+    },
+    "gp8_read_bars": {
+      "len": 2225,
+      "keywords": {
+        "tempoAutomations": true,
+        "timeSignature": true,
+        "keySignature": true,
+        "barDurationMismatch": true,
+        "cursorPosition": true,
+        "selection": true
+      }
+    },
+    "gp8_get_cursor_state": {
+      "len": 1359,
+      "keywords": {
+        "cursorPosition": true,
+        "selection": true,
+        "selectionRestored=false": true
+      }
+    },
+    "gp8_apply_edits": {
+      "len": 7599,
+      "keywords": {
+        "bar_duration_mismatch": true,
+        "hidden_fields_in_revision:true": true,
+        "full_file": true,
+        "rev3": true
+      }
+    },
+    "gp8_get_changes": {
+      "len": 691,
+      "keywords": {
+        "timeSignature": true,
+        "keySignature": true,
+        "hasAnacrusis": true,
+        "tempoAutomations": true
+      }
+    }
+  },
+  "apply_edits_enums": {
+    "edits_op": [
+      "set_fret",
+      "set_note",
+      "add_note",
+      "delete_note",
+      "replace_note",
+      "set_rhythm",
+      "set_dots",
+      "add_drum",
+      "add_midi"
+    ],
+    "structure_ops_op": [
+      "create_beat",
+      "remove_beat"
+    ]
+  },
+  "list_capabilities": {
+    "isError": false,
+    "ok": true,
+    "count": 11
+  },
+  "describe_add_midi": {
+    "ok": true,
+    "id": "add_midi",
+    "binding_op": "add_midi"
+  },
+  "reject_bend": {
+    "code": -32602,
+    "message": "Invalid params: edits[0]: op 'bend' is not registered in the capability catalog (registered edits ops: add_drum, add_midi, add_note, delete_note, replace_note, set_dots, set_fret, set_note, set_rhythm)"
+  },
+  "reject_seh": {
+    "code": -32602,
+    "message": "Invalid params: edits[0]: op 'seh' is not registered in the capability catalog (registered edits ops: add_drum, add_midi, add_note, delete_note, replace_note, set_dots, set_fret, set_note, set_rhythm)"
+  }
+}

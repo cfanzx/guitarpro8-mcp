@@ -1,0 +1,97 @@
+# Reference unified diff for catalog v1 integration into gp8_mcp_server.py
+# Generated against server 0.10.0 sha256 69135988DC1F0C3DC58C3C8D4E317D5DC7DE67D2EF64394186C4907B3FF8DCA8
+# m2-core is editing this file in parallel: prefer patch/apply_catalog_patch.py (anchor-based,
+# idempotent, dry-run by default) over `git apply` on this diff.
+--- a/gp8_mcp_server.py
++++ b/gp8_mcp_server.py
+@@ -41,6 +41,15 @@
+ import time
+ import traceback
+ from ctypes import wintypes
++# >>> GP8_CATALOG_V1 >>>
++# Capability catalog v1 (task-45): SSOT registry + list/describe tools +
++# verify_args preflight validation of gp8_apply_edits entries.
++_catalog_dir = os.environ.get("GP8_CATALOG_DIR") or os.path.join(
++    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "catalog")
++if _catalog_dir not in sys.path:
++    sys.path.insert(0, _catalog_dir)
++import gp8_catalog_mcp as _catalog_mcp
++# <<< GP8_CATALOG_V1 <<<
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ 
+ SERVER_NAME = "gp8-m25-mcp"
+@@ -654,6 +663,12 @@
+     },
+ ]
+ 
++# >>> GP8_CATALOG_V1 >>>
++# Expose registry-backed catalog tools and drive the op enums from the SSOT registry.
++TOOLS.extend(_catalog_mcp.CATALOG_TOOLS)
++_catalog_mcp.sync_apply_edits_schema(TOOLS)
++# <<< GP8_CATALOG_V1 <<<
++
+ # Read-only tools keep readOnlyHint=true; write tools must declare readOnlyHint=false.
+ # Codex exec auto-approves MCP tools only when the server declares them read-only
+ # (annotations.readOnlyHint); without this, Codex cancels the call with
+@@ -664,6 +679,9 @@
+     "gp8_stack_state", "gp8_get_cursor_state",
+     "gp8_version_gate", "gp8_get_document_state",
+ }
++# >>> GP8_CATALOG_V1 >>>
++_READONLY_TOOLS |= set(_catalog_mcp.CATALOG_TOOL_NAMES)
++# <<< GP8_CATALOG_V1 <<<
+ _WRITE_ANNOTATIONS = {
+     "gp8_apply_edits": {"readOnlyHint": False, "destructiveHint": True,
+                         "idempotentHint": True, "openWorldHint": False},
+@@ -983,6 +1001,9 @@
+     "gp8_redo": {"pid", "document_id", "steps"},
+     "gp8_backup": {"pid", "document_id"},
+ }
++# >>> GP8_CATALOG_V1 >>>
++_ALLOWED_ARGS.update(_catalog_mcp.CATALOG_ALLOWED_ARGS)
++# <<< GP8_CATALOG_V1 <<<
+ 
+ _WRITE_TOOLS = {"gp8_apply_edits", "gp8_undo", "gp8_redo", "gp8_backup"}
+ 
+@@ -1276,6 +1297,12 @@
+             raise RpcError(-32602, "Invalid params: depth must be an integer 0..8")
+         out["depth"] = max(0, min(8, depth))
+ 
++    # >>> GP8_CATALOG_V1 >>>
++    if tool in _catalog_mcp.CATALOG_TOOL_NAMES:
++        _catalog_err = _catalog_mcp.validate_tool_args(tool, out)
++        if _catalog_err:
++            raise RpcError(-32602, "Invalid params: " + _catalog_err)
++    # <<< GP8_CATALOG_V1 <<<
+     if tool == "gp8_read_bars":
+         tids = out.get("track_ids")
+         if tids is not None:
+@@ -1330,8 +1357,14 @@
+         if steps is not None and (not _is_int(steps) or steps < 1 or steps > 200):
+             raise RpcError(-32602, "Invalid params: steps must be an integer 1..200")
+ 
++    # >>> GP8_CATALOG_V1 >>>
+     if tool == "gp8_apply_edits":
++        try:
++            _catalog_mcp.validate_apply_edits_request_or_raise(out)
++        except _catalog_mcp.CatalogValidationError as _catalog_ce:
++            raise RpcError(-32602, "Invalid params: " + _catalog_ce.message) from None
+         cmd, legacy_used = _build_apply_edits_args(out)
++    # <<< GP8_CATALOG_V1 <<<
+         out["_pipe_command"] = cmd
+         out["_legacy_string_used"] = legacy_used
+     return out
+@@ -1415,6 +1448,12 @@
+         payload = tool_gp8_status(args)
+         payload["tool"] = name
+         return _tool_content(payload, False)
++    # >>> GP8_CATALOG_V1 >>>
++    if name in _catalog_mcp.CATALOG_TOOL_NAMES:
++        _catalog_args = _validate_arguments(name, args)
++        _catalog_payload = _catalog_mcp.call_catalog_tool(name, _catalog_args)
++        return _tool_content(_catalog_payload, _catalog_payload.get("ok") is False)
++    # <<< GP8_CATALOG_V1 <<<
+     if name not in _ALLOWED_ARGS:
+         raise RpcError(-32602, "Invalid params: unknown tool %r" % (name,))
+     args = _validate_arguments(name, args)
+

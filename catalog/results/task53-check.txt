@@ -1,0 +1,3 @@
+[INFO] registry: 17 implemented, 5 planned, 8 categories
+[INFO] server: version=0.11.0 ops: edit=15 struct=2 uses_catalog=True
+catalog check: 0 error(s), 0 warning(s), 2 info

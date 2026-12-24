@@ -1,0 +1,44 @@
+test_missing_op_and_field_error_indexing (__main__.ApplyRequestTests.test_missing_op_and_field_error_indexing) ... ok
+test_or_raise (__main__.ApplyRequestTests.test_or_raise) ... ok
+test_test_only_ops_default_rejected_and_opt_in (__main__.ApplyRequestTests.test_test_only_ops_default_rejected_and_opt_in) ... ok
+test_unregistered_ops_rejected (__main__.ApplyRequestTests.test_unregistered_ops_rejected) ... ok
+test_valid_request (__main__.ApplyRequestTests.test_valid_request) ... ok
+test_add_drum_contract (__main__.ContractTests.test_add_drum_contract) ... ok
+test_add_midi_contract (__main__.ContractTests.test_add_midi_contract) ... ok
+test_add_note_contract (__main__.ContractTests.test_add_note_contract) ... ok
+test_bend_contract (__main__.ContractTests.test_bend_contract) ... ok
+test_create_beat_contract (__main__.ContractTests.test_create_beat_contract) ... ok
+test_dead_note_contract (__main__.ContractTests.test_dead_note_contract) ... ok
+test_delete_note_contract (__main__.ContractTests.test_delete_note_contract) ... ok
+test_hammer_on_pull_off_contract (__main__.ContractTests.test_hammer_on_pull_off_contract) ... ok
+test_palm_mute_contract (__main__.ContractTests.test_palm_mute_contract) ... ok
+test_remove_beat_contract (__main__.ContractTests.test_remove_beat_contract) ... ok
+test_replace_note_contract (__main__.ContractTests.test_replace_note_contract) ... ok
+test_set_dots_contract (__main__.ContractTests.test_set_dots_contract) ... ok
+test_set_fret_contract (__main__.ContractTests.test_set_fret_contract) ... ok
+test_set_note_contract (__main__.ContractTests.test_set_note_contract) ... ok
+test_set_rhythm_contract (__main__.ContractTests.test_set_rhythm_contract) ... ok
+test_slide_contract (__main__.ContractTests.test_slide_contract) ... ok
+test_tie_contract (__main__.ContractTests.test_tie_contract) ... ok
+test_call_catalog_tool (__main__.McpIntegrationTests.test_call_catalog_tool) ... ok
+test_sync_apply_edits_schema (__main__.McpIntegrationTests.test_sync_apply_edits_schema) ... ok
+test_tool_definitions (__main__.McpIntegrationTests.test_tool_definitions) ... ok
+test_validate_tool_args (__main__.McpIntegrationTests.test_validate_tool_args) ... ok
+test_describe_implemented_and_planned (__main__.RegistryTests.test_describe_implemented_and_planned) ... ok
+test_describe_unknown (__main__.RegistryTests.test_describe_unknown) ... ok
+test_list_default_only_implemented (__main__.RegistryTests.test_list_default_only_implemented) ... ok
+test_list_filters (__main__.RegistryTests.test_list_filters) ... ok
+test_list_include_planned (__main__.RegistryTests.test_list_include_planned) ... ok
+test_list_invalid_filter (__main__.RegistryTests.test_list_invalid_filter) ... ok
+test_planned_verify_not_implemented (__main__.RegistryTests.test_planned_verify_not_implemented) ... ok
+test_registry_meta_and_ids (__main__.RegistryTests.test_registry_meta_and_ids) ... ok
+test_schema_and_ssot_checks (__main__.RegistryTests.test_schema_and_ssot_checks) ... ok
+test_unknown_verify (__main__.RegistryTests.test_unknown_verify) ... ok
+test_examples_agree_with_server (__main__.ServerParityTests.test_examples_agree_with_server) ... ok
+test_invalid_cases_agree_with_server (__main__.ServerParityTests.test_invalid_cases_agree_with_server) ... ok
+test_server_ops_match_registry (__main__.ServerParityTests.test_server_ops_match_registry) ... ok
+
+----------------------------------------------------------------------
+Ran 39 tests in 0.033s
+
+OK
