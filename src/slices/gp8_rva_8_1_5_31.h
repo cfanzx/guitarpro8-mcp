@@ -3,7 +3,7 @@
 // Extracted verbatim from Gp8HandM25.cpp (GP8 8.1.5.31 RVA offsets + version metadata).
 // ------------------------------------------------------------ version/limits
 
-static const char *kDllVersion = "m25-0.19.0";
+static const char *kDllVersion = "m25-0.19.1";
 static const size_t kMaxRequestFrame = 4u * 1024u * 1024u;   // 4 MiB
 static const size_t kMaxResponseFrame = 16u * 1024u * 1024u; // 16 MiB
 static const DWORD kPipeReadIdleTimeoutMs = 10000;

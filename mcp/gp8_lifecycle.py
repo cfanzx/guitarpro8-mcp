@@ -255,6 +255,7 @@ def _p0b_doc_flow(name, args):
         _live_save_session(launched)
         return {"ok": True, "tool": name, "reopened": True, "oldDocumentId": old_doc,
                 "newDocumentId": launched.get("documentId"), "newRevision": launched.get("revision"),
+                "new_revision": launched.get("revision"),
                 "pid": launched.get("pid"), "path": path,
                 "sourcePath": source_path, "workingCopyPath": launched.get("workingCopyPath"),
                 "savePath": launched.get("savePath"), "discardedUnsaved": bool(dirty and discard)}

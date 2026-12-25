@@ -319,7 +319,9 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                  'set_tuplet_group, set_repeat, set_alternate_endings, set_direction, set_accent, set_triplet_feel, '
                  'set_tempo_automation, set_lyrics, set_chord, unset_chord. Key guards: protect is fail-closed '
                  "(non-empty => unsupported_parameter, zero writes); old 'string' is 0-based GPIF stringIndex (prefer "
-                 '1-based stringNumber); add_drum/add_midi require an existing target Beat (use structure_ops '
+                 '1-based stringNumber on stringed tracks; on non-stringed tracks like piano/vocal/organ use 0-based '
+                 "'string'); cross-bar tie should be placed in its own Pass-2 batch; add_drum/add_midi require an "
+                 'existing target Beat (use structure_ops '
                  'create_beat first; same-beat drum element duplicate => drum_element_duplicate); '
                  'set_fret/set_note/tie/hammer_on_pull_off/etc have the per-op constraints in the inputSchema and '
                  'catalog; set_chord is voice 1 only and NEVER clears existing notes (overwrite_notes=true rejected); '
@@ -327,7 +329,7 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                  'are relative -1/0..5 (>5 rejected); set_lyrics line 0..4; set_repeat end=true needs count>=2; '
                  'set_direction rejects 19; set_tempo_automation keeps all non-Tempo automation and refuses deleting '
                  'the last Tempo point; typed set_chord uses Chord::Type 0..28. Readback/errors: '
-                 'applied_count/noop_count/undo steps/revision/changes/warnings. For exact per-op fields, enums, '
+                 'applied_count/noop_count/undo steps/new_revision+newRevision/changes/warnings. For exact per-op fields, enums, '
                  'examples and quirks use gp8_list_capabilities / gp8_describe_capability (e.g. '
                  "gp8_describe_capability capability_id='set_chord').",
   'inputSchema': {'type': 'object',
@@ -1289,7 +1291,9 @@ TOOLS = [{'name': 'gp8_get_score_summary',
   'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
  {'name': 'gp8_open',
   'description': 'B1 fail-closed open: requires no running GuitarPro.exe (never double-launches or kills an existing '
-                 'GP8); canonicalizes an existing .gp path, starts GP8 on an isolated working copy via start-m25.ps1, '
+                 'GP8; if GP8 is already running, reuse the active session via gp8_get_score_summary / gp8_attach '
+                 'instead of calling gp8_open again); canonicalizes an existing .gp path, starts GP8 on an isolated '
+                 'working copy via start-m25.ps1, '
                  'injects the handler DLL, waits for the pipe, and verifies documentId/revision. Response keeps path '
                  'for compatibility and also returns sourcePath (input original), workingCopyPath (isolated copy '
                  'opened by GP8) and savePath (where GP8 saves).',
@@ -1304,7 +1308,8 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                  'strict boolean discard_unsaved=true with explicit document_id (unsaved_changes / '
                  'discard_requires_document_id), and the active document/path to match the managed session unless '
                  'document_id explicitly names it (active_document_mismatch). Then closes via stop-m25.ps1, restarts '
-                 'with the same openedFilePath, injects, verifies a NEW documentId and rev3.',
+                 'with the same openedFilePath, injects, verifies a NEW documentId and rev3 (returns both newRevision '
+                 'and new_revision).',
   'inputSchema': {'type': 'object',
                   'properties': {'document_id': {'type': 'string'},
                                  'discard_unsaved': {'type': 'boolean'},
@@ -1585,7 +1590,7 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
  {'name': 'gp8_export_wav',
-  'description': 'Render the active score headlessly via GPRSE AudioExportManager directly to a 44.1kHz 16-bit stereo WAV file (no modal dialog).',
+  'description': 'Render the active score (full song, optional 1-based bar_from..bar_to range, and/or optional 0-based single track without mutating Score solo/mute) headlessly via GPRSE AudioExportManager directly to a 44.1kHz 16-bit stereo WAV file (no modal dialog).',
   'inputSchema': {'type': 'object',
                   'properties': {'pid': {'type': 'integer', 'minimum': 1},
                                  'document_id': {'type': 'string'},
@@ -1593,7 +1598,11 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                                  'metronome': {'type': 'boolean', 'default': False},
                                  'countdown': {'type': 'boolean', 'default': False},
                                  'max_seconds': {'type': 'integer', 'minimum': 1, 'maximum': 600, 'default': 300},
-                                 'overwrite': {'type': 'boolean', 'default': False}},
+                                 'overwrite': {'type': 'boolean', 'default': False},
+                                 'ensure_parent': {'type': 'boolean', 'default': True, 'description': 'Automatically create missing parent directories for output_path (default true).'},
+                                 'bar_from': {'type': 'integer', 'minimum': 1, 'description': 'Optional 1-based start bar (inclusive); must be paired with bar_to.'},
+                                 'bar_to': {'type': 'integer', 'minimum': 1, 'description': 'Optional 1-based end bar (inclusive); must be paired with bar_from.'},
+                                 'track': {'type': 'integer', 'minimum': 0, 'description': 'Optional 0-based track index for isolated single-track export (does not modify Score solo/mute).'}},
                   'required': ['document_id', 'output_path'],
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': False}}]
@@ -1702,7 +1711,7 @@ _ALLOWED_ARGS = {
     "gp8_channelstrip_parameter": {"document_id", "track", "index", "value", "allow_automation"},
     "gp8_list_soundbanks": {"pid", "query", "installed_only", "limit"},
     "gp8_set_track_sound": {"pid", "document_id", "track", "sound", "patch_id", "name", "label"},
-    "gp8_export_wav": {"pid", "document_id", "output_path", "metronome", "countdown", "max_seconds", "overwrite"},
+    "gp8_export_wav": {"pid", "document_id", "output_path", "metronome", "countdown", "max_seconds", "overwrite", "ensure_parent", "bar_from", "bar_to", "track"},
 }
 
 _ALLOWED_ARGS.update(_catalog_mcp.CATALOG_ALLOWED_ARGS)

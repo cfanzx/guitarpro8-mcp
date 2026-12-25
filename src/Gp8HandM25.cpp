@@ -9079,10 +9079,22 @@ static std::string doApplyEdits(const ApplyReq &req)
     if (verifyFailIndex >= 0) {
         // Never leave a half-applied request behind: roll back everything this
         // request added (content macro + structure commands).
-        std::string o = "{\"ok\":false,\"cmd\":\"apply_edits\",\"error\":\"verification_failed\",\"firstBadEditIndex\":" +
-                        std::to_string(verifyFailIndex) + ",\"applied_count\":" + std::to_string(appliedCount) +
-                        ",\"structure_applied\":" + std::to_string(structureApplied);
         const EditPlan &fp = plans[(size_t)verifyFailIndex];
+        std::string vdetail = "edit[" + std::to_string(verifyFailIndex) + "] op=" + fp.op +
+                              " track=" + std::to_string(fp.track) +
+                              " staff=" + std::to_string(fp.staff) +
+                              " bar=" + std::to_string(fp.bar) +
+                              " voice=" + std::to_string(fp.voice) +
+                              " beat=" + std::to_string(fp.beat);
+        if (fp.kind == 15 && fp.tech.toBar != fp.bar)
+            vdetail += " (cross-bar tie to bar=" + std::to_string(fp.tech.toBar) +
+                       " beat=" + std::to_string(fp.tech.toBeat) +
+                       "; hint: split cross-bar tie into its own Pass-2 batch)";
+        std::string o = "{\"ok\":false,\"cmd\":\"apply_edits\",\"error\":\"verification_failed\",\"detail\":";
+        appendJsonString(o, vdetail);
+        o += ",\"firstBadEditIndex\":" +
+             std::to_string(verifyFailIndex) + ",\"applied_count\":" + std::to_string(appliedCount) +
+             ",\"structure_applied\":" + std::to_string(structureApplied);
         if (fp.kind != 9) {
             const BeatSample *fab = findBeatSample(*after, fp.track, fp.staff, fp.bar, fp.voice, fp.beat);
             const BeatSample *fcb = findBeatSample(*cur, fp.track, fp.staff, fp.bar, fp.voice, fp.beat);
@@ -9989,12 +10001,15 @@ static std::string testSetCursor(const std::string &arg)
 #endif
 
 // ---------------------------------------------------------- F17 version gate
-// Locks GuitarPro.exe 8.1.5.31 + known exe/GPCore hashes. On mismatch every
-// non-diagnostic command is refused with version_mismatch (zero model access,
-// zero writes); only ping/version_gate remain available. The test build may
-// simulate a mismatch via env GP8M25_TEST_FORCE_VERSION_MISMATCH=exe|gpcore|1.
+// Locks GuitarPro.exe version 8.1.5.31 + known GPCore.dll hash (exe hash is
+// recorded as exeHashMatched for diagnostics without blocking patched/custom
+// 8.1.5.31 launchers). On version or GPCore mismatch every non-diagnostic
+// command is refused with version_mismatch (zero model access, zero writes);
+// only ping/version_gate remain available. The test build may simulate a
+// mismatch via env GP8M25_TEST_FORCE_VERSION_MISMATCH=exe|gpcore|1.
 struct VersionGateInfo {
     bool ok = false;
+    bool exeHashMatched = false;
     std::string exePath, exeVersion, exeSha256;
     std::string gpcorePath, gpcoreSha256;
     std::string detail;
@@ -10091,7 +10106,8 @@ static void initVersionGate()
             g_vg.gpcorePath = wideToUtf8(corePath);
             g_vg.gpcoreSha256 = sha256FileHex(corePath);
         }
-        bool exeOk = (g_vg.exeVersion == kWantVersion && g_vg.exeSha256 == kWantExeSha);
+        bool exeVerOk = (g_vg.exeVersion == kWantVersion);
+        g_vg.exeHashMatched = (g_vg.exeSha256 == kWantExeSha);
         bool coreOk = (g_vg.gpcoreSha256 == kWantCoreSha);
 #ifdef GP8M25_TEST_ONLY
         char force[64] = {0};
@@ -10099,18 +10115,19 @@ static void initVersionGate()
         if (fn > 0 && fn < sizeof(force)) {
             std::string f(force);
             if (f == "1" || f == "exe")
-                exeOk = false;
+                exeVerOk = false;
             else if (f == "gpcore")
                 coreOk = false;
         }
 #endif
-        g_vg.ok = exeOk && coreOk;
-        g_vg.detail = g_vg.ok ? "version_and_hash_ok"
-                              : (std::string("version_mismatch: ") + (!exeOk ? "GuitarPro.exe version/hash mismatch; " : "") +
-                                 (!coreOk ? "GPCore.dll hash mismatch" : ""));
-        logf("version_gate: ok=%d exeVersion=%s exeSha=%s gpcoreSha=%s detail=%s",
-             g_vg.ok ? 1 : 0, g_vg.exeVersion.c_str(), g_vg.exeSha256.c_str(),
-             g_vg.gpcoreSha256.c_str(), g_vg.detail.c_str());
+        g_vg.ok = exeVerOk && coreOk;
+        g_vg.detail = g_vg.ok
+                          ? (g_vg.exeHashMatched ? "version_and_hash_ok" : "version_and_gpcore_ok_exe_hash_relaxed")
+                          : (std::string("version_mismatch: ") + (!exeVerOk ? "GuitarPro.exe version mismatch; " : "") +
+                             (!coreOk ? "GPCore.dll hash mismatch" : ""));
+        logf("version_gate: ok=%d exeVersion=%s exeHashMatched=%d exeSha=%s gpcoreSha=%s detail=%s",
+             g_vg.ok ? 1 : 0, g_vg.exeVersion.c_str(), g_vg.exeHashMatched ? 1 : 0,
+             g_vg.exeSha256.c_str(), g_vg.gpcoreSha256.c_str(), g_vg.detail.c_str());
     });
 }
 
@@ -10123,6 +10140,8 @@ static std::string versionGateJson(const char *cmdName)
     appendJsonString(o, kDllVersion);
     o += ",\"versionGateOk\":";
     o += g_vg.ok ? "true" : "false";
+    o += ",\"exeHashMatched\":";
+    o += g_vg.exeHashMatched ? "true" : "false";
     o += ",\"expectedVersion\":\"8.1.5.31\"";
     o += ",\"exePath\":";
     appendJsonString(o, g_vg.exePath);

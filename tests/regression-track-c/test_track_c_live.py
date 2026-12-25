@@ -108,6 +108,8 @@ def main() -> int:
 
     pid = None
     tmp_wav = Path(tempfile.gettempdir()) / f"gp8_track_c_test_{os.getpid()}.wav"
+    tmp_sub_dir = Path(tempfile.gettempdir()) / f"gp8_track_c_sub_{os.getpid()}"
+    tmp_sub_wav = tmp_sub_dir / "nested" / "track2_b1_b2.wav"
     try:
         err, op = c.call("gp8_open", {"path": str(sample)})
         if err or not op.get("ok"):
@@ -157,12 +159,40 @@ def main() -> int:
             wdetail = f"ch={nch} sr={fr} frames={nf} rms={rms:.5f} sounding={wr.get('soundingLengthInFrames')}"
         check("export_wav_headless", ok_w, wdetail)
 
+        # 4. Headless WAV export with bar_from/bar_to + single track + ensure_parent
+        err_r, wr2 = c.call("gp8_export_wav", {
+            "document_id": doc_id, "output_path": str(tmp_sub_wav),
+            "bar_from": 1, "bar_to": 2, "track": 2,
+            "metronome": False, "countdown": False, "max_seconds": 30,
+            "overwrite": True, "ensure_parent": True,
+        })
+        ok_r = (
+            (not err_r)
+            and wr2.get("ok") is True
+            and tmp_sub_wav.is_file()
+            and wr2.get("barRange") == [1, 2]
+            and wr2.get("track") == 2
+            and isinstance(wr2.get("rms"), (int, float))
+        )
+        rdetail = (
+            f"err={wr2.get('error')} barRange={wr2.get('barRange')} "
+            f"track={wr2.get('track')} rms={wr2.get('rms')} dur={wr2.get('durationSeconds')}"
+        )
+        if ok_r:
+            with wave.open(str(tmp_sub_wav), "rb") as wf2:
+                ok_r = (wf2.getnchannels() == 2 and wf2.getframerate() == 44100 and wf2.getnframes() > 0)
+        check("export_wav_range_single_track", ok_r, rdetail)
+
     finally:
-        if tmp_wav.exists():
-            try:
-                tmp_wav.unlink()
-            except Exception:
-                pass
+        for fp in (tmp_wav, tmp_sub_wav):
+            if fp.exists():
+                try:
+                    fp.unlink()
+                except Exception:
+                    pass
+        if tmp_sub_dir.exists():
+            import shutil
+            shutil.rmtree(tmp_sub_dir, ignore_errors=True)
         if pid:
             subprocess.run(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(STOP_SCRIPT),

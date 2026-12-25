@@ -646,11 +646,11 @@ static bool writeWavFile16Stereo(const std::wstring &path, uint32_t sampleRate,
 
 static std::string exportWavJson(const std::string &arg)
 {
-    // usage: export_wav <doc> <path_hex> <metronome:0|1> <countdown:0|1> <max_seconds>
+    // usage: export_wav <doc> <path_hex> <metronome:0|1> <countdown:0|1> <max_seconds> [bar_from|- bar_to|- track|-]
     std::vector<std::string> t = splitBy(arg, ' ');
-    if (t.size() != 5)
+    if (t.size() != 5 && t.size() != 8)
         return errorJson("export_wav", "invalid_argument",
-                         "usage: export_wav <doc> <path_hex> <metronome:0|1> <countdown:0|1> <max_seconds>");
+                         "usage: export_wav <doc> <path_hex> <metronome:0|1> <countdown:0|1> <max_seconds> [bar_from|- bar_to|- track|-]");
     ChainInfo ci;
     if (!resolveChain(ci)) return errorJson("export_wav", "no_active_document", ci.error);
     std::string curDoc = ensureDocumentId(ci.view, ci.idoc, ci.score);
@@ -666,10 +666,65 @@ static std::string exportWavJson(const std::string &arg)
     if (!parseExactInt(t[4], maxSec) || maxSec < 1 || maxSec > 600)
         return errorJson("export_wav", "invalid_argument", "max_seconds must be 1..600");
 
+    bool hasRange = false;
+    int barFrom = 0, barTo = 0;
+    bool hasTrack = false;
+    int trackIdx = -1;
+    if (t.size() == 8) {
+        bool bfSet = (t[5] != "-");
+        bool btSet = (t[6] != "-");
+        if (bfSet != btSet)
+            return errorJson("export_wav", "invalid_argument", "bar_from and bar_to must be provided together");
+        if (bfSet) {
+            if (!parseExactInt(t[5], barFrom) || !parseExactInt(t[6], barTo) || barFrom < 1 || barTo < barFrom)
+                return errorJson("export_wav", "invalid_argument", "bar_from/bar_to must satisfy 1 <= bar_from <= bar_to");
+            hasRange = true;
+        }
+        if (t[7] != "-") {
+            if (!parseExactInt(t[7], trackIdx) || trackIdx < 0)
+                return errorJson("export_wav", "invalid_argument", "track must be an integer >= 0");
+            hasTrack = true;
+        }
+    }
+
     uintptr_t gb = moduleBase(L"GPCore.dll");
     uintptr_t rb = moduleBase(L"GPRSE.dll");
     if (gb < 0x10000) return errorJson("export_wav", "gpcore_missing", "GPCore.dll not loaded");
     if (rb < 0x10000) return errorJson("export_wav", "gprse_missing", "GPRSE.dll not loaded");
+
+    if (hasTrack || hasRange) {
+        std::shared_ptr<Snapshot> snap = makeSnapshot();
+        if (!snap || !snap->ok)
+            return errorJson("export_wav", "snapshot_failed", snap ? snap->error : "null");
+        if (hasTrack && (size_t)trackIdx >= snap->tracks.size())
+            return errorJson("export_wav", "track_out_of_range", "track index out of range");
+        if (hasRange) {
+            int maxBars = 0;
+            if (!snap->tracks.empty() && !snap->tracks[0].staffBarCounts.empty())
+                maxBars = (int)snap->tracks[0].staffBarCounts[0];
+            if (maxBars > 0 && barTo > maxBars)
+                return errorJson("export_wav", "bar_out_of_range", "bar_to exceeds score bar count");
+        }
+    }
+
+    if (hasRange) {
+        WriteCtx w; std::string werr;
+        if (!makeWriteCtx(ci, w, werr))
+            return errorJson("export_wav", "write_ctx_unavailable", werr);
+        int selTrack = hasTrack ? trackIdx : 0;
+        Handle8 idxFrom, idxTo;
+        try {
+            wrIndexCtor(w, idxFrom, selTrack, barFrom - 1, -1, 0, 0);
+            wrIndexCtor(w, idxTo, selTrack, barTo - 1, -1, 0, 0);
+            wrCursorSelectRange(w, idxFrom, idxTo);
+            wrIndexDtor(w, idxTo);
+            wrIndexDtor(w, idxFrom);
+        } catch (...) {
+            wrIndexDtor(w, idxTo);
+            wrIndexDtor(w, idxFrom);
+            return errorJson("export_wav", "selection_failed", "ScoreCursor::select failed for bar range");
+        }
+    }
 
     std::shared_ptr<void> scoreSp;
     try {
@@ -687,14 +742,15 @@ static std::string exportWavJson(const std::string &arg)
     int64_t soundingLen = 0;
     int64_t totalFrames = 0;
     std::vector<int16_t> pcm;
+    double sumSq = 0.0;
     try {
         ((void (__cdecl *)(void *, const void *))(rb + RVA_RSE_AEM_CTOR))(aemBuf.data(), &scoreSp);
         aemConstructed = true;
         ((void (__cdecl *)(void *, bool))(rb + RVA_RSE_AEM_SET_COUNTDOWN))(aemBuf.data(), cdown != 0);
         ((void (__cdecl *)(void *, bool))(rb + RVA_RSE_AEM_SET_METRONOME))(aemBuf.data(), met != 0);
-        ((void (__cdecl *)(void *, bool))(rb + RVA_RSE_AEM_SET_SELECTION))(aemBuf.data(), false);
-        ((void (__cdecl *)(void *, bool))(rb + RVA_RSE_AEM_SET_SEPARATE))(aemBuf.data(), false);
-        std::optional<int> optTrack = std::nullopt;
+        ((void (__cdecl *)(void *, bool))(rb + RVA_RSE_AEM_SET_SELECTION))(aemBuf.data(), hasRange);
+        ((void (__cdecl *)(void *, bool))(rb + RVA_RSE_AEM_SET_SEPARATE))(aemBuf.data(), hasTrack);
+        std::optional<int> optTrack = hasTrack ? std::optional<int>(trackIdx) : std::nullopt;
         ((void (__cdecl *)(void *, const void *))(rb + RVA_RSE_AEM_PREPARE))(aemBuf.data(), &optTrack);
         soundingLen = ((int64_t (__cdecl *)(const void *))(rb + RVA_RSE_AEM_SOUNDING_LEN))(aemBuf.data());
         std::vector<float> left, right;
@@ -730,6 +786,7 @@ static std::string exportWavJson(const std::string &arg)
             for (size_t k = 0; k < take; ++k) {
                 float fl = left[k]; if (fl > 1.0f) fl = 1.0f; else if (fl < -1.0f) fl = -1.0f;
                 float fr = right[k]; if (fr > 1.0f) fr = 1.0f; else if (fr < -1.0f) fr = -1.0f;
+                sumSq += (double)fl * (double)fl + (double)fr * (double)fr;
                 pcm.push_back((int16_t)(fl * 32767.0f));
                 pcm.push_back((int16_t)(fr * 32767.0f));
             }
@@ -751,14 +808,20 @@ static std::string exportWavJson(const std::string &arg)
         return errorJson("export_wav", "wav_write_failed", "failed to write wav file");
 
     double dur = (double)totalFrames / (double)sampleRate;
+    double rms = (totalFrames > 0) ? std::sqrt(sumSq / (2.0 * (double)totalFrames)) : 0.0;
     std::string o = "{\"ok\":true,\"cmd\":\"export_wav\",\"documentId\":"; appendJsonString(o, curDoc);
     o += ",\"path\":"; appendJsonString(o, outPathUtf8);
     o += ",\"sampleRate\":" + std::to_string((unsigned long)sampleRate);
     o += ",\"channels\":2,\"bitsPerSample\":16";
     o += ",\"frames\":" + std::to_string((long long)totalFrames);
     o += ",\"durationSeconds\":" + std::to_string(dur);
+    o += ",\"rms\":" + std::to_string(rms);
     o += ",\"bytes\":" + std::to_string((unsigned long long)bytesWritten);
     o += ",\"soundingLengthInFrames\":" + std::to_string((long long)soundingLen);
+    if (hasRange) o += ",\"barRange\":[" + std::to_string(barFrom) + "," + std::to_string(barTo) + "]";
+    else o += ",\"barRange\":null";
+    if (hasTrack) o += ",\"track\":" + std::to_string(trackIdx);
+    else o += ",\"track\":null";
     o += "}";
     return o;
 }

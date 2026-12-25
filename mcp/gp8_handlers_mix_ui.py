@@ -281,8 +281,17 @@ def handle_mix_ui_tool(name: str, raw_args) -> dict:
                 raise RpcError(-32602, "Invalid params: output_path must end with .wav")
             parent = os.path.dirname(os.path.abspath(out_path))
             if not os.path.isdir(parent):
-                payload = {"ok": False, "tool": name, "error": "parent_dir_not_found", "path": out_path}
-                return live_call("_tool_content", _tool_content, payload, True)
+                if args.get("ensure_parent", True):
+                    try:
+                        os.makedirs(parent, exist_ok=True)
+                    except OSError as exc:
+                        payload = {"ok": False, "tool": name, "error": "parent_dir_create_failed",
+                                   "path": out_path, "detail": str(exc)}
+                        return live_call("_tool_content", _tool_content, payload, True)
+                else:
+                    payload = {"ok": False, "tool": name, "error": "parent_dir_not_found", "path": out_path,
+                               "detail": "parent directory does not exist; create it or pass ensure_parent=true"}
+                    return live_call("_tool_content", _tool_content, payload, True)
             if os.path.exists(out_path) and args.get("overwrite") is not True:
                 payload = {"ok": False, "tool": name, "error": "output_exists", "path": out_path,
                            "message": "pass overwrite=true to replace an existing .wav file"}
@@ -291,7 +300,18 @@ def handle_mix_ui_tool(name: str, raw_args) -> dict:
             met = 1 if args.get("metronome", False) else 0
             cd = 1 if args.get("countdown", False) else 0
             ms = int(args.get("max_seconds", 300))
-            cmd = "export_wav %s %s %d %d %d" % (args["document_id"], ph, met, cd, ms)
+            bf = args.get("bar_from")
+            bt = args.get("bar_to")
+            tr = args.get("track")
+            if bf is not None or bt is not None or tr is not None:
+                cmd = "export_wav %s %s %d %d %d %s %s %s" % (
+                    args["document_id"], ph, met, cd, ms,
+                    "-" if bf is None else str(int(bf)),
+                    "-" if bt is None else str(int(bt)),
+                    "-" if tr is None else str(int(tr)),
+                )
+            else:
+                cmd = "export_wav %s %s %d %d %d" % (args["document_id"], ph, met, cd, ms)
         else:
             raise RpcError(-32602, "Invalid params: unknown tool %r" % (name,))
         timeout = max(180.0, float(args.get("max_seconds", 300))) if name == "gp8_export_wav" else (_T.DEFAULT_WRITE_TIMEOUT if name in _WRITE_TOOLS else _T.PIPE_TIMEOUT)

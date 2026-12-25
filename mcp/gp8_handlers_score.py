@@ -1257,13 +1257,25 @@ def _validate_arguments(tool: str, args) -> dict:
         op = out.get("output_path")
         if not isinstance(op, str) or not op.strip():
             raise RpcError(-32602, "Invalid params: output_path must be a non-empty string")
-        for bk in ("metronome", "countdown", "overwrite"):
+        for bk in ("metronome", "countdown", "overwrite", "ensure_parent"):
             if bk in out and not isinstance(out[bk], bool):
                 raise RpcError(-32602, "Invalid params: %s must be a boolean" % bk)
         if "max_seconds" in out:
             ms = out["max_seconds"]
             if not _is_int(ms) or ms < 1 or ms > 600:
                 raise RpcError(-32602, "Invalid params: max_seconds must be an integer 1..600")
+        has_bf = "bar_from" in out and out["bar_from"] is not None
+        has_bt = "bar_to" in out and out["bar_to"] is not None
+        if has_bf != has_bt:
+            raise RpcError(-32602, "Invalid params: bar_from and bar_to must be provided together")
+        if has_bf:
+            bf, bt = out["bar_from"], out["bar_to"]
+            if not _is_int(bf) or not _is_int(bt) or bf < 1 or bt < bf:
+                raise RpcError(-32602, "Invalid params: bar_from/bar_to must satisfy 1 <= bar_from <= bar_to")
+        if "track" in out and out["track"] is not None:
+            tr = out["track"]
+            if not _is_int(tr) or tr < 0:
+                raise RpcError(-32602, "Invalid params: track must be an integer >= 0")
 
     if tool == "gp8_set_track_sound":
         tr = out.get("track")

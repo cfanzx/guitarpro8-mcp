@@ -23,7 +23,7 @@ from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SERVER_NAME = "gp8-m25-mcp"
-SERVER_VERSION = "0.24.0"
+SERVER_VERSION = "0.24.1"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
@@ -414,6 +414,10 @@ def post_process_pipe_payload(name, payload, args, pid):
         warnings.append(
             "legacy_string_index_used: edit field 'string' is the GPIF 0-based stringIndex "
             "(deprecated); prefer 1-based 'stringNumber' on stringed tracks")
+    if "new_revision" in payload and "newRevision" not in payload:
+        payload["newRevision"] = payload["new_revision"]
+    elif "newRevision" in payload and "new_revision" not in payload:
+        payload["new_revision"] = payload["newRevision"]
     return payload
 
 

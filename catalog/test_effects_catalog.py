@@ -215,7 +215,7 @@ class ServerEffectsToolTests(unittest.TestCase):
         self.assertEqual(len(self.srv.TOOLS), 38)
 
     def test_server_version_024(self):
-        self.assertEqual(self.srv.SERVER_VERSION, "0.24.0")
+        self.assertEqual(self.srv.SERVER_VERSION, "0.24.1")
 
     def test_dispatch_list_effects(self):
         res = self.srv.tool_call("gp8_list_effects", {"category": "Reverb"})
