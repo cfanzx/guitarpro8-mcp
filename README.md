@@ -71,8 +71,8 @@
 - **操作系统**：Windows 10 / 11（x64）
 - **Guitar Pro**：正版 Guitar Pro **`8.1.5.31`**（x64）。本仓库不包含 `GuitarPro.exe` 或其他宿主文件；开始前请先保存并关闭已运行的 Guitar Pro 8（`gp8_open` 遇到已有实例会拒绝启动，不会结束你的窗口）。
 - **Python**：Python 3.10+（仅需标准库，无第三方依赖）
-- **原生处理器 DLL**：从本仓库的 **`v0.24.0` GitHub Release** 下载预编译的 `Gp8HandM25.dll`（`m25-0.19.0`），放到仓库根目录；或按下文自行编译。该 DLL 动态链接 Qt 5.15（`Qt5Core` / `Qt5Gui` / `Qt5Widgets`），本仓库**不含** Guitar Pro 宿主、Qt 源码或 Qt 二进制。
-- **编译环境（可选，仅自行编译 DLL 时需要）**：Visual Studio 2022（MSVC x64 工具链）及 Qt 5.15.3 的 QtCore / QtGui / QtWidgets 头文件与导入库（LGPLv3/GPLv3）。`build.bat` 当前将 `VCVARS` 指向 `D:\Tools\VS2022BuildTools\VC\Auxiliary\Build\vcvars64.bat`，将 `QTBASE` 指向 `D:\Tools\Qt\5.15.3\src\qtbase-everywhere-src-5.15.3`，并要求仓库根目录的 `work\` 下存在 `Qt5Core.lib`、`Qt5Gui.lib`、`Qt5Widgets.lib`（`work/` 不在仓库内）。请按本机安装位置准备这三项，或修改 `build.bat` 内的 `VCVARS` / `QTBASE` 路径。
+- **原生处理器 DLL**：从本仓库的 **`v0.24.1` GitHub Release** 下载预编译的 `Gp8HandM25.dll`（`m25-0.19.1`），放到仓库根目录；或按下文自行编译。该 DLL 动态链接 Qt 5.15（`Qt5Core` / `Qt5Gui` / `Qt5Widgets`），本仓库**不含** Guitar Pro 宿主、Qt 源码或 Qt 二进制。
+- **编译环境（可选，仅自行编译 DLL 时需要）**：Visual Studio 2022（MSVC x64 工具链）及 Qt 5.15.3 的 QtCore / QtGui / QtWidgets 头文件与导入库（LGPLv3/GPLv3）。`build.bat` 优先通过 `GP8_VCVARS`（未设置时尝试 `vswhere.exe` 自动定位 `vcvars64.bat`）与 `GP8_QTBASE`（指向 Qt 5.15.3 `qtbase` 源码目录）定位构建依赖，并要求仓库根目录的 `work\` 下存在 `Qt5Core.lib`、`Qt5Gui.lib`、`Qt5Widgets.lib`（`work/` 不在仓库内）。
 - **GuitarPro.exe 定位**：默认在固定盘符的标准安装目录 `Program Files\Arobas Music\Guitar Pro 8\GuitarPro.exe`（或 `Program Files\Guitar Pro 8\GuitarPro.exe`）查找；非标准安装目录请设置环境变量 `GP8_EXE` 为 `GuitarPro.exe` 的完整绝对路径。
 
 ### 1. 放置原生处理器 DLL（或自行编译）
@@ -119,7 +119,7 @@ powershell -ExecutionPolicy Bypass -File mcp\start-mcp-server.ps1 -Port 53125
 2. 读取：`gp8_get_score_summary(document_id="<documentId>")`；按小节读取需给出 1-based 闭区间 `bar_from`、`bar_to`，例如 `gp8_read_bars(document_id="<documentId>", bar_from=1, bar_to=4)`（`track_ids` 可省略表示全部轨道）。
 3. 写入：`gp8_apply_edits` 的必填参数为 `document_id`、`expected_revision`（取读取响应中的当前 `revision`）、`target_scope`（至少包含 1-based `bar_from`、`bar_to`）和 `request_id`（非空、无空白、≤128 字符），并须提供 `edits` 或 `structure_ops` 之一；具体 `op`、字段与约束以 `tools/list`、`gp8_list_capabilities`、`gp8_describe_capability` 为准。`gp8_undo(document_id="<documentId>")` 可撤销最近一步；如需整请求回滚，传 `gp8_undo(document_id="<documentId>", request_id="<request_id>")`。
 4. 音色与效果器：先用 `gp8_list_soundbanks()` 查可用音色及 `patch_id`，再用 `gp8_set_track_sound(document_id="<documentId>", track=0, patch_id="<patch_id>")` 切换；效果器参数用 `gp8_list_effects` / `gp8_describe_effect` 查询后传给 `gp8_effect_parameter`。
-5. 无弹窗导出 WAV：`gp8_export_wav(document_id="<documentId>", output_path="C:\\Music\\out.wav")`——`output_path` 必须是绝对路径、以 `.wav` 结尾且父目录已存在；目标已存在时默认拒绝覆盖，需传 `overwrite=true`。
+5. 无弹窗导出 WAV：`gp8_export_wav(document_id="<documentId>", output_path="C:\\Music\\out.wav")`（支持可选 `bar_from`/`bar_to` 区间与 `track` 单轨隔离导出）——`output_path` 须以 `.wav` 结尾，默认 `ensure_parent=true` 自动创建缺失父目录；目标已存在时默认拒绝覆盖，需传 `overwrite=true`。
 6. 确认无误后调用 `gp8_save(document_id="<documentId>")`：它只保存当前工作副本（`workingCopyPath` / `savePath`，位于 `%TEMP%\gp8-m25-...`），不会覆盖原稿 `sourcePath`；如需更新原稿，请手动把 `savePath` 复制回原位置。文档无未保存改动时默认返回 `save_not_dirty`，可显式传 `force=true`。
 
 ---
