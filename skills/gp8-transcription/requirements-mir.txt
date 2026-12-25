@@ -1,0 +1,10 @@
+# Optional dependencies for scripts/mir_probe.py
+# (scripts/patch_compiler.py and scripts/build_audit_slice.py use Python stdlib only.)
+numpy>=1.24
+scipy>=1.10
+soundfile>=0.12
+librosa>=0.10
+torch>=2.1
+torchfcpe>=0.0.4
+basic-pitch>=0.3
+onnxruntime>=1.17
