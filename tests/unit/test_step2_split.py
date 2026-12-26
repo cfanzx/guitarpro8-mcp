@@ -111,7 +111,7 @@ class Step2SplitTests(unittest.TestCase):
     def test_instructions_still_clean(self):
         instr = S.SERVER_INSTRUCTIONS
         self.assertNotIn("m25-0.8.0", instr)
-        self.assertIn("m25-0.19.0", instr)
+        self.assertIn("m25-0.19.1", instr)
         self.assertIn("set_chord", instr)
 
 

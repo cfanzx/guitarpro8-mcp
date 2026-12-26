@@ -261,7 +261,7 @@ class Step1FixTests(unittest.TestCase):
         resp = S.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         instr = resp["result"]["instructions"]
         self.assertNotIn("m25-0.8.0", instr)
-        self.assertIn("m25-0.19.0", instr)
+        self.assertIn("m25-0.19.1", instr)
         self.assertIn("set_chord", instr)
         self.assertIn("set_repeat", instr)
         self.assertIn("set_accent", instr)
@@ -274,7 +274,7 @@ class Step1FixTests(unittest.TestCase):
         S.list_guitarpro_pids = lambda: []
         S._p0b_save_session = lambda obj: saved.append(dict(obj))
         S._p0b_launch = lambda path, tag: ({
-            "pid": 111, "documentId": "d1", "revision": "rev3-x", "dllVersion": "m25-0.19.0",
+            "pid": 111, "documentId": "d1", "revision": "rev3-x", "dllVersion": "m25-0.19.1",
             "path": path, "tag": tag, "sourcePath": path,
             "workingCopyPath": self.wc, "savePath": self.wc}, "ok", None)
         res = call_tool("gp8_open", {"path": self.src})

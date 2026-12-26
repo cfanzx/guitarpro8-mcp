@@ -14,6 +14,7 @@ Guitar Pro 8's 69-step Undo stack limit.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import defaultdict
@@ -42,6 +43,163 @@ VALID_STRUCTURE_OPS = {
 }
 
 SET_LYRICS_WHITELIST = {"op", "track", "line", "bar_offset", "text", "visible"}
+
+COMPACT_SCHEMA_ID = "gp8-compact-patches-1.0"
+
+# Positional shorthand layouts for lossless compact patch encoding.
+# Format: op_name -> tuple of positional field names; an optional trailing dict
+# merges any remaining fields (e.g. dynamic, dead, to, accidental, voice, staff).
+COMPACT_OP_LAYOUTS: dict[str, tuple[str, ...]] = {
+    "set_fret": ("beat", "stringNumber", "fret"),
+    "add_note": ("beat", "stringNumber", "fret"),
+    "set_note": ("beat", "stringNumber", "fret"),
+    "delete_note": ("beat", "stringNumber"),
+    "add_midi": ("beat", "midi"),
+    "add_drum": ("beat", "midi"),
+    "delete_drum": ("beat", "midi"),
+    "clear_beat": ("beat",),
+    "set_rhythm": ("beat", "duration"),
+    "set_dynamic": ("beat", "dynamic"),
+    "dead_note": ("beat", "stringNumber"),
+    "palm_mute": ("beat", "stringNumber"),
+    "tie": ("beat", "stringNumber"),
+    "slide": ("beat", "stringNumber", "type"),
+    "create_beat": ("beat",),
+    "remove_beat": ("beat",),
+}
+
+
+def _expand_compact_op(
+    item: Any,
+    defaults: dict[str, Any],
+    track: int,
+    bar: int,
+    source: str,
+) -> dict[str, Any]:
+    if isinstance(item, dict):
+        op = dict(defaults)
+        op.update(item)
+        op.setdefault("track", track)
+        if op.get("op") != "set_lyrics":
+            op.setdefault("bar", bar)
+        return op
+    if isinstance(item, list) and item and isinstance(item[0], str):
+        op_name = item[0]
+        layout = COMPACT_OP_LAYOUTS.get(op_name)
+        if layout is None:
+            raise ValueError(f"{source}: compact list op {op_name!r} has no positional layout; use dict form")
+        rest = item[1:]
+        extra: dict[str, Any] = {}
+        if rest and isinstance(rest[-1], dict):
+            extra = rest[-1]
+            rest = rest[:-1]
+        if len(rest) != len(layout):
+            raise ValueError(
+                f"{source}: compact op {op_name!r} expects {len(layout)} positional args "
+                f"{layout}, got {len(rest)}"
+            )
+        op = dict(defaults)
+        op["op"] = op_name
+        op["track"] = track
+        if op_name != "set_lyrics":
+            op["bar"] = bar
+        for k, v in zip(layout, rest):
+            op[k] = v
+        op.update(extra)
+        return op
+    raise ValueError(f"{source}: invalid compact op entry {item!r}")
+
+
+def expand_compact_document(data: dict[str, Any], source: str = "<memory>") -> list[dict[str, Any]]:
+    """Expand a lossless gp8-compact-patches-1.0 document into standard patch dicts."""
+    defaults = dict(data.get("defaults") or {})
+    default_track = defaults.pop("track", None)
+    patches: list[dict[str, Any]] = []
+    seq = 0
+
+    def _emit_bar_group(track_id: int, bar_id: int, items: list[Any], reason: str = "") -> None:
+        nonlocal seq
+        ops: list[dict[str, Any]] = []
+        sops: list[dict[str, Any]] = []
+        for it in items:
+            expanded = _expand_compact_op(it, defaults, track_id, bar_id, source)
+            name = expanded.get("op")
+            if name in VALID_STRUCTURE_OPS:
+                sops.append(expanded)
+            else:
+                ops.append(expanded)
+        seq += 1
+        patches.append({
+            "id": f"C{seq:04d}",
+            "track": track_id,
+            "bar": bar_id,
+            "reason": reason,
+            "ops": ops,
+            "structure_ops": sops,
+        })
+
+    if "tracks" in data and isinstance(data["tracks"], dict):
+        for tk_raw, bars_map in data["tracks"].items():
+            track_id = int(tk_raw)
+            if not isinstance(bars_map, dict):
+                raise ValueError(f"{source}: tracks[{tk_raw!r}] must map bar -> list of ops")
+            for bar_raw, items in bars_map.items():
+                if not isinstance(items, list):
+                    raise ValueError(f"{source}: tracks[{tk_raw}][{bar_raw}] must be a list")
+                _emit_bar_group(track_id, int(bar_raw), items)
+    elif "bars" in data and isinstance(data["bars"], dict):
+        if not isinstance(default_track, int):
+            raise ValueError(f"{source}: compact 'bars' form requires integer defaults.track")
+        for bar_raw, items in data["bars"].items():
+            if not isinstance(items, list):
+                raise ValueError(f"{source}: bars[{bar_raw}] must be a list")
+            _emit_bar_group(default_track, int(bar_raw), items)
+    else:
+        raise ValueError(f"{source}: compact document must contain 'tracks' or 'bars'")
+    return patches
+
+
+def compress_patches_document(doc: dict[str, Any]) -> dict[str, Any]:
+    """Losslessly compress a standard {'patches': [...]} document into gp8-compact-patches-1.0."""
+    patches = doc.get("patches")
+    if not isinstance(patches, list):
+        raise ValueError("input document must have a 'patches' list")
+
+    tracks_out: dict[str, dict[str, list[Any]]] = {}
+    for p in patches:
+        track_id = int(p["track"])
+        bar_id = int(p["bar"])
+        tk_key = str(track_id)
+        bar_key = str(bar_id)
+        bucket = tracks_out.setdefault(tk_key, {}).setdefault(bar_key, [])
+        combined = list(p.get("structure_ops") or []) + list(p.get("ops") or [])
+        for raw_op in combined:
+            op = dict(raw_op)
+            op_name = op.get("op")
+            layout = COMPACT_OP_LAYOUTS.get(op_name) if isinstance(op_name, str) else None
+            # Strip inherited track/bar only when they match the enclosing group
+            if op.get("track") == track_id:
+                op.pop("track", None)
+            if op_name != "set_lyrics" and op.get("bar") == bar_id:
+                op.pop("bar", None)
+            if layout and all(k in op for k in layout):
+                row: list[Any] = [op_name] + [op[k] for k in layout]
+                extra = {k: v for k, v in op.items() if k != "op" and k not in layout}
+                if extra:
+                    row.append(extra)
+                bucket.append(row)
+            else:
+                bucket.append(op)
+
+    return {
+        "schema": COMPACT_SCHEMA_ID,
+        "tracks": tracks_out,
+    }
+
+
+def _canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _note_key(op: dict[str, Any]) -> tuple[Any, ...]:
@@ -170,6 +328,7 @@ def compile_plan(
     max_ops_per_batch: int = 40,
     undo_checkpoint: int = 45,
     track_meta_path: Path | None = None,
+    emit_static_checkpoints: bool = True,
 ) -> dict[str, Any]:
     track_meta = _load_track_meta(track_meta_path)
     all_patches: list[dict[str, Any]] = []
@@ -178,7 +337,14 @@ def compile_plan(
 
     for path in input_paths:
         data = json.loads(path.read_text(encoding="utf-8"))
-        patches = data.get("patches", [])
+        if isinstance(data, dict) and data.get("schema") == COMPACT_SCHEMA_ID:
+            try:
+                patches = expand_compact_document(data, source=path.name)
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
+        else:
+            patches = data.get("patches", []) if isinstance(data, dict) else None
         if not isinstance(patches, list):
             errors.append(f"{path}: 'patches' must be a list")
             continue
@@ -266,15 +432,21 @@ def compile_plan(
 
         if merged_sops:
             policy = "two_phase_waves"
-            per_bar_sops: dict[int, int] = defaultdict(int)
+            per_slot_sops: dict[tuple[int, int, int, int], int] = defaultdict(int)
             for sop in merged_sops:
-                per_bar_sops[sop.get("bar", bar_from)] += 1
-            est_undo = max(per_bar_sops.values(), default=1) + (1 if folded_ops else 0)
+                slot = (
+                    int(sop.get("track", track)),
+                    int(sop.get("staff", 1)),
+                    int(sop.get("bar", bar_from)),
+                    int(sop.get("voice", 1)),
+                )
+                per_slot_sops[slot] += 1
+            est_undo = max(per_slot_sops.values(), default=1) + (1 if folded_ops else 0)
         else:
             policy = "single_macro"
             est_undo = 1
 
-        if undo_used + est_undo > undo_checkpoint and undo_used > 0:
+        if emit_static_checkpoints and undo_used + est_undo > undo_checkpoint and undo_used > 0:
             checkpoint_count += 1
             steps.append({
                 "action": "save_and_restart_gp8",
@@ -303,6 +475,7 @@ def compile_plan(
             "bar_range": [bar_from, bar_to],
             "patch_ids": patch_ids,
             "estimated_undo_steps": est_undo,
+            "payload_sha256": _canonical_sha256(payload),
             "payload": payload,
         })
         undo_used += est_undo
@@ -355,9 +528,14 @@ def compile_plan(
         s.get("estimated_undo_steps", 0) for s in steps if s["action"] == "gp8_apply_edits"
     )
     all_tracks = sorted(set(by_track.keys()) | {t["track"] for t in cross_bar_ties})
+    plan_hash = _canonical_sha256([
+        {"batch_id": s.get("batch_id"), "payload_sha256": s.get("payload_sha256")}
+        for s in steps if s["action"] == "gp8_apply_edits"
+    ])
     return {
-        "schema_version": "gp8-patch-plan-1.1",
+        "schema_version": "gp8-patch-plan-1.2",
         "target_mcp_version": "0.24.1",
+        "plan_hash": plan_hash,
         "summary": {
             "input_files": [str(p) for p in input_paths],
             "total_patches": len(all_patches) + len(cross_bar_ties),
@@ -375,11 +553,12 @@ def compile_plan(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compile GP8 transcription patches into v0.24.1+ batches.")
-    parser.add_argument("--inputs", nargs="+", required=True, help="Patch JSON file paths")
+    parser.add_argument("--inputs", nargs="+", required=True, help="Patch JSON file paths (standard or compact v1.0)")
     parser.add_argument("--out", required=True, help="Output compiled plan JSON path")
     parser.add_argument("--bars-per-batch", type=int, default=8, help="Max bar span per batch (default: 8)")
     parser.add_argument("--max-ops-per-batch", type=int, default=40, help="Max edit ops per batch (default: 40)")
     parser.add_argument("--undo-checkpoint", type=int, default=45, help="Undo step budget before restart checkpoint (default: 45)")
+    parser.add_argument("--no-static-checkpoints", action="store_true", help="Omit static restart steps (let gp8_batch_runner manage dynamic undo checkpoints)")
     parser.add_argument("--track-meta", default=None, help="Optional JSON with track metadata (isStringed) for dry-run validation")
     args = parser.parse_args()
 
@@ -401,6 +580,7 @@ def main() -> int:
             max_ops_per_batch=args.max_ops_per_batch,
             undo_checkpoint=args.undo_checkpoint,
             track_meta_path=tmeta,
+            emit_static_checkpoints=not args.no_static_checkpoints,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

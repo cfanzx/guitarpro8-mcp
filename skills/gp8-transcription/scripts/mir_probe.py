@@ -21,6 +21,8 @@ losing continuous audio details to plain MIDI conversion:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+import hashlib
 import json
 import math
 import sys
@@ -31,11 +33,15 @@ from typing import Any
 import librosa
 import numpy as np
 import soundfile as sf
-import torch
 
 
 def _load_slice(
-    audio_path: Path, t_start: float, t_end: float, target_sr: int = 22050
+    audio_path: Path,
+    t_start: float,
+    t_end: float,
+    target_sr: int = 22050,
+    *,
+    allow_empty: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Load stereo (or mono duplicated) slice [t_start, t_end] and mono mix."""
     info = sf.info(str(audio_path))
@@ -43,6 +49,10 @@ def _load_slice(
     start_frame = max(0, int(round(t_start * sr_orig)))
     stop_frame = min(info.frames, int(round(t_end * sr_orig)))
     if stop_frame <= start_frame:
+        if allow_empty:
+            empty_mono = np.zeros(0, dtype=np.float32)
+            empty_stereo = np.zeros((2, 0), dtype=np.float32)
+            return empty_mono, empty_stereo, target_sr
         raise ValueError(f"Empty slice [{t_start:.3f}, {t_end:.3f}] for {audio_path.name}")
 
     data, sr = sf.read(
@@ -135,6 +145,7 @@ def _extract_fcpe_f0(
     mono: np.ndarray, sr: int, bar_from: int, bar_dur: float, device: str
 ) -> list[dict[str, Any]]:
     """Extract 10ms F0 pitch contours and summarize continuous pitch/bend per active segment."""
+    import torch
     import torchfcpe
 
     audio_16k = librosa.resample(mono, orig_sr=sr, target_sr=16000) if sr != 16000 else mono
@@ -234,7 +245,10 @@ def cmd_probe(args: argparse.Namespace) -> int:
     bar_dur = (60.0 / args.bpm) * args.beats_per_bar
     t_start = args.offset + (args.bar_from - 1) * bar_dur
     t_end = args.offset + args.bar_to * bar_dur
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cpu"
+    if args.f0:
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
 
     mono, stereo, sr = _load_slice(audio_path, t_start, t_end, target_sr=22050)
     result: dict[str, Any] = {
@@ -267,67 +281,263 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_compare(args: argparse.Namespace) -> int:
-    """Layer C: Compare GP8 exported WAV against reference stem per bar via CQT cosine similarity."""
-    ref_path = Path(args.ref)
-    gp_path = Path(args.gp_wav)
-    bar_dur = (60.0 / args.bpm) * args.beats_per_bar
-    t_start = args.offset + (args.bar_from - 1) * bar_dur
-    t_end = args.offset + args.bar_to * bar_dur
+class _BoundedCqtCache:
+    """Bounded LRU cache for per-bar CQT magnitudes keyed by PCM digest."""
 
-    ref_mono, _, sr = _load_slice(ref_path, t_start, t_end, target_sr=22050)
-    gp_t0 = args.gp_offset + (args.bar_from - 1) * bar_dur if args.gp_full_song else 0.0
+    def __init__(self, max_bytes: int = 128 * 1024 * 1024) -> None:
+        self.max_bytes = max(0, int(max_bytes))
+        self._store: OrderedDict[tuple[bytes, int], np.ndarray] = OrderedDict()
+        self._bytes = 0
+        self.hits = 0
+        self.misses = 0
+
+    def get_cqt(self, seg: np.ndarray, sr: int) -> np.ndarray:
+        if self.max_bytes <= 0:
+            self.misses += 1
+            return np.abs(librosa.cqt(seg, sr=sr, n_bins=72, bins_per_octave=12))
+        seg_c = np.ascontiguousarray(seg, dtype=np.float32)
+        key = (hashlib.blake2b(seg_c.tobytes(), digest_size=16).digest(), sr)
+        hit = self._store.get(key)
+        if hit is not None:
+            self._store.move_to_end(key)
+            self.hits += 1
+            return hit
+        self.misses += 1
+        arr = np.abs(librosa.cqt(seg_c, sr=sr, n_bins=72, bins_per_octave=12))
+        nbytes = int(arr.nbytes)
+        if nbytes <= self.max_bytes:
+            while self._bytes + nbytes > self.max_bytes and self._store:
+                _, evicted = self._store.popitem(last=False)
+                self._bytes -= int(evicted.nbytes)
+            self._store[key] = arr
+            self._bytes += nbytes
+        return arr
+
+
+def compare_pair(
+    ref_path: Path,
+    gp_path: Path,
+    *,
+    bpm: float,
+    bar_from: int,
+    bar_to: int,
+    beats_per_bar: float = 4.0,
+    offset: float = 0.0,
+    gp_offset: float = 0.0,
+    gp_full_song: bool = False,
+    threshold: float = 0.72,
+    active_rms: float = 1e-4,
+    min_bar_coverage: float = 0.5,
+    cqt_cache: _BoundedCqtCache | None = None,
+) -> dict[str, Any]:
+    """Compare GP8 WAV vs reference stem per bar with missing/extra/truncation detection."""
+    bar_dur = (60.0 / bpm) * beats_per_bar
+    t_start = offset + (bar_from - 1) * bar_dur
+    t_end = offset + bar_to * bar_dur
+    target_sr = 22050
+
+    ref_mono, _, sr = _load_slice(ref_path, t_start, t_end, target_sr=target_sr, allow_empty=True)
+    gp_t0 = gp_offset + (bar_from - 1) * bar_dur if gp_full_song else 0.0
     gp_t1 = gp_t0 + (t_end - t_start)
-    gp_mono, _, _ = _load_slice(gp_path, gp_t0, gp_t1, target_sr=22050)
+    gp_mono, _, _ = _load_slice(gp_path, gp_t0, gp_t1, target_sr=target_sr, allow_empty=True)
 
-    n = min(len(ref_mono), len(gp_mono))
-    ref_mono, gp_mono = ref_mono[:n], gp_mono[:n]
+    expected_samples = max(1, int(round((bar_to - bar_from + 1) * bar_dur * sr)))
+    ref_coverage = round(min(1.0, len(ref_mono) / expected_samples), 4)
+    gp_coverage = round(min(1.0, len(gp_mono) / expected_samples), 4)
 
-    bars = []
-    flagged = []
-    active_sims = []
-    for idx, bar_num in enumerate(range(args.bar_from, args.bar_to + 1)):
+    bars: list[dict[str, Any]] = []
+    flagged: list[dict[str, Any]] = []
+    missing_bars: list[int] = []
+    extra_bars: list[int] = []
+    truncated_bars: list[int] = []
+    active_sims: list[float] = []
+    ref_active_count = 0
+    gp_active_count = 0
+
+    for idx, bar_num in enumerate(range(bar_from, bar_to + 1)):
         i0 = int(round(idx * bar_dur * sr))
-        i1 = min(n, int(round((idx + 1) * bar_dur * sr)))
-        if i1 - i0 < 2048:
-            continue
-        r_seg = ref_mono[i0:i1]
-        g_seg = gp_mono[i0:i1]
-        g_rms = float(np.sqrt(np.mean(g_seg * g_seg) + 1e-12))
-        active = g_rms > 1e-4
-        c1 = np.abs(librosa.cqt(r_seg, sr=sr, n_bins=72, bins_per_octave=12))
-        c2 = np.abs(librosa.cqt(g_seg, sr=sr, n_bins=72, bins_per_octave=12))
-        m = min(c1.shape[1], c2.shape[1])
-        v1, v2 = c1[:, :m].flatten(), c2[:, :m].flatten()
-        sim = float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9))
-        entry = {"bar": bar_num, "cqt_sim": round(sim, 4), "active": active}
+        i1 = int(round((idx + 1) * bar_dur * sr))
+        bar_len = max(1, i1 - i0)
+        min_required = max(2048, int(round(bar_len * min_bar_coverage)))
+
+        r_seg = ref_mono[i0:min(len(ref_mono), i1)] if i0 < len(ref_mono) else np.zeros(0, dtype=np.float32)
+        g_seg = gp_mono[i0:min(len(gp_mono), i1)] if i0 < len(gp_mono) else np.zeros(0, dtype=np.float32)
+
+        r_cov = round(min(1.0, len(r_seg) / bar_len), 4)
+        g_cov = round(min(1.0, len(g_seg) / bar_len), 4)
+        r_rms = float(np.sqrt(np.mean(r_seg * r_seg) + 1e-12)) if len(r_seg) > 0 else 0.0
+        g_rms = float(np.sqrt(np.mean(g_seg * g_seg) + 1e-12)) if len(g_seg) > 0 else 0.0
+        ref_active = len(r_seg) >= 2048 and r_rms > active_rms
+        gp_active = len(g_seg) >= 2048 and g_rms > active_rms
+
+        if ref_active:
+            ref_active_count += 1
+        if gp_active:
+            gp_active_count += 1
+
+        if len(g_seg) < min_required:
+            status = "truncated_in_gp"
+            sim = 0.0
+            active = True
+            truncated_bars.append(bar_num)
+        elif len(r_seg) < min_required:
+            status = "truncated_in_ref"
+            sim = 0.0
+            active = True
+            truncated_bars.append(bar_num)
+        elif not ref_active and not gp_active:
+            status = "both_silent"
+            sim = 1.0
+            active = False
+        elif ref_active and not gp_active:
+            status = "missing_in_gp"
+            sim = 0.0
+            active = True
+            missing_bars.append(bar_num)
+        elif not ref_active and gp_active:
+            status = "extra_in_gp"
+            sim = 0.0
+            active = True
+            extra_bars.append(bar_num)
+        else:
+            m_len = min(len(r_seg), len(g_seg))
+            r_cmp = r_seg[:m_len]
+            g_cmp = g_seg[:m_len]
+            if cqt_cache is not None:
+                c1 = cqt_cache.get_cqt(r_cmp, sr)
+                c2 = cqt_cache.get_cqt(g_cmp, sr)
+            else:
+                c1 = np.abs(librosa.cqt(r_cmp, sr=sr, n_bins=72, bins_per_octave=12))
+                c2 = np.abs(librosa.cqt(g_cmp, sr=sr, n_bins=72, bins_per_octave=12))
+            m = min(c1.shape[1], c2.shape[1])
+            v1, v2 = c1[:, :m].flatten(), c2[:, :m].flatten()
+            sim = float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9))
+            active = True
+            status = "low_cqt" if sim < threshold else "ok"
+
+        entry = {
+            "bar": bar_num,
+            "cqt_sim": round(sim, 4),
+            "active": active,
+            "status": status,
+            "ref_rms": round(r_rms, 6),
+            "gp_rms": round(g_rms, 6),
+            "ref_cov": r_cov,
+            "gp_cov": g_cov,
+        }
         bars.append(entry)
         if active:
             active_sims.append(sim)
-            if sim < args.threshold:
+            if status != "ok":
                 flagged.append(entry)
 
     active_mean = round(float(np.mean(active_sims)), 4) if active_sims else 0.0
     active_p10 = round(float(np.percentile(active_sims, 10)), 4) if active_sims else 0.0
 
-    out = {
-        "schema": "gp8-wav-residual-1.1",
+    return {
+        "schema": "gp8-wav-residual-1.2",
         "ref": ref_path.name,
         "gp_wav": gp_path.name,
-        "bar_range": [args.bar_from, args.bar_to],
-        "threshold": args.threshold,
+        "bar_range": [bar_from, bar_to],
+        "threshold": threshold,
+        "active_rms": active_rms,
+        "ref_coverage": ref_coverage,
+        "gp_coverage": gp_coverage,
+        "ref_active_bars": ref_active_count,
+        "gp_active_bars": gp_active_count,
         "active_bars": len(active_sims),
         "active_mean_cqt": active_mean,
         "active_p10_cqt": active_p10,
+        "missing_bars": missing_bars,
+        "extra_bars": extra_bars,
+        "truncated_bars": truncated_bars,
+        "passed": len(flagged) == 0,
         "flagged_bars": flagged,
         "all_bars": bars,
     }
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    """Layer C: Compare GP8 exported WAV against reference stem per bar via CQT cosine similarity."""
+    out = compare_pair(
+        Path(args.ref),
+        Path(args.gp_wav),
+        bpm=args.bpm,
+        bar_from=args.bar_from,
+        bar_to=args.bar_to,
+        beats_per_bar=args.beats_per_bar,
+        offset=args.offset,
+        gp_offset=args.gp_offset,
+        gp_full_song=args.gp_full_song,
+        threshold=args.threshold,
+        active_rms=args.active_rms,
+    )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
-        f"OK | compared={len(bars)} bars (active={len(active_sims)}, mean={active_mean}, p10={active_p10}) "
-        f"| flagged(<{args.threshold})={len(flagged)} | out={out_path}"
+        f"OK | compared={len(out['all_bars'])} bars (active={out['active_bars']}, "
+        f"mean={out['active_mean_cqt']}, p10={out['active_p10_cqt']}) "
+        f"| flagged={len(out['flagged_bars'])} "
+        f"(missing={len(out['missing_bars'])}, extra={len(out['extra_bars'])}, trunc={len(out['truncated_bars'])}) "
+        f"| out={out_path}"
+    )
+    return 0
+
+
+def cmd_compare_batch(args: argparse.Namespace) -> int:
+    """Run multiple compare jobs in a single Python process with a bounded CQT cache."""
+    spec = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    jobs = spec if isinstance(spec, list) else spec.get("jobs", [])
+    cache = _BoundedCqtCache(max_bytes=int(args.cache_mb * 1024 * 1024))
+    results: list[dict[str, Any]] = []
+    for job in jobs:
+        res = compare_pair(
+            Path(job["ref"]),
+            Path(job["gp_wav"]),
+            bpm=float(job["bpm"]),
+            bar_from=int(job["bar_from"]),
+            bar_to=int(job["bar_to"]),
+            beats_per_bar=float(job.get("beats_per_bar", 4.0)),
+            offset=float(job.get("offset", 0.0)),
+            gp_offset=float(job.get("gp_offset", 0.0)),
+            gp_full_song=bool(job.get("gp_full_song", False)),
+            threshold=float(job.get("threshold", 0.72)),
+            active_rms=float(job.get("active_rms", 1e-4)),
+            cqt_cache=cache,
+        )
+        if job.get("out"):
+            op = Path(job["out"])
+            op.parent.mkdir(parents=True, exist_ok=True)
+            op.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        results.append({
+            "id": job.get("id", Path(job["gp_wav"]).stem),
+            "passed": res["passed"],
+            "active_bars": res["active_bars"],
+            "active_mean_cqt": res["active_mean_cqt"],
+            "active_p10_cqt": res["active_p10_cqt"],
+            "flagged": len(res["flagged_bars"]),
+            "missing": len(res["missing_bars"]),
+            "extra": len(res["extra_bars"]),
+            "truncated": len(res["truncated_bars"]),
+            "gp_coverage": res["gp_coverage"],
+        })
+
+    summary = {
+        "schema": "gp8-wav-residual-batch-1.0",
+        "jobs": len(results),
+        "all_passed": all(r["passed"] for r in results),
+        "cache_hits": cache.hits,
+        "cache_misses": cache.misses,
+        "results": results,
+    }
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(
+        f"OK | batch_jobs={len(results)} | all_passed={summary['all_passed']} "
+        f"| cache_hits={cache.hits}/{cache.hits + cache.misses}"
     )
     return 0
 
@@ -360,8 +570,15 @@ def main() -> int:
     p2.add_argument("--bar-from", type=int, required=True)
     p2.add_argument("--bar-to", type=int, required=True)
     p2.add_argument("--threshold", type=float, default=0.72)
+    p2.add_argument("--active-rms", type=float, default=1e-4, help="RMS threshold to classify a bar as active")
     p2.add_argument("--out", required=True)
     p2.set_defaults(func=cmd_compare)
+
+    p3 = sub.add_parser("compare-batch", help="Batch per-bar CQT residual comparison with bounded CQT cache")
+    p3.add_argument("--manifest", required=True, help="JSON file containing list of compare jobs or {jobs:[...]}")
+    p3.add_argument("--cache-mb", type=float, default=128.0, help="Bounded CQT cache size in MiB")
+    p3.add_argument("--out", default="", help="Optional summary JSON output path")
+    p3.set_defaults(func=cmd_compare_batch)
 
     args = parser.parse_args()
     return args.func(args)

@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/MCP_Server-v0.24.0-38BDF8?style=flat-square" alt="MCP Server v0.24.0" />
-  <img src="https://img.shields.io/badge/Handler_DLL-m25--0.19.0-F59E0B?style=flat-square" alt="DLL m25-0.19.0" />
+  <img src="https://img.shields.io/badge/MCP_Server-v0.24.1-38BDF8?style=flat-square" alt="MCP Server v0.24.1" />
+  <img src="https://img.shields.io/badge/Handler_DLL-m25--0.19.1-F59E0B?style=flat-square" alt="DLL m25-0.19.1" />
   <img src="https://img.shields.io/badge/Guitar_Pro-8.1.5.31_(x64)-10B981?style=flat-square" alt="Guitar Pro 8.1.5.31 x64" />
   <img src="https://img.shields.io/badge/Protocol-MCP_Streamable_HTTP-6366F1?style=flat-square" alt="MCP Streamable HTTP" />
   <img src="https://img.shields.io/badge/Tools-38-0EA5E9?style=flat-square" alt="38 MCP Tools" />
@@ -77,7 +77,7 @@
 
 ### 1. 放置原生处理器 DLL（或自行编译）
 
-- **使用 Release 中的 DLL**：把 `v0.24.0` Release 的 `Gp8HandM25.dll` 放到仓库根目录（默认加载路径为 `<仓库根目录>\Gp8HandM25.dll`），无需编译，直接跳到第 2 步。
+- **使用 Release 中的 DLL**：把 `v0.24.1` Release 的 `Gp8HandM25.dll` 放到仓库根目录（默认加载路径为 `<仓库根目录>\Gp8HandM25.dll`），无需编译，直接跳到第 2 步。
 - **自行编译**：先准备上节所列的 VS2022、Qt 5.15.3 头文件及 `work\Qt5Core.lib` / `work\Qt5Gui.lib` / `work\Qt5Widgets.lib`，确认 `build.bat` 的 `VCVARS`、`QTBASE` 与真机一致，然后在仓库根目录运行：
 
 ```powershell
