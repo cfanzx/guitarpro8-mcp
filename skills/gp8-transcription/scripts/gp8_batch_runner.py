@@ -339,6 +339,14 @@ def _same_path(a: str | None, b: Path | None) -> bool:
         return False
 
 
+def _is_unknown_arg_error(err: McpCallError, arg_name: str) -> bool:
+    """Detect older MCP servers rejecting new optional compact args at -32602 validation (zero writes)."""
+    if err.layer != "jsonrpc":
+        return False
+    msg = err.message.lower()
+    return ("unknown argument" in msg or "-32602" in msg) and arg_name.lower() in msg
+
+
 def _do_checkpoint(
     client: McpHttpClient,
     journal: Journal,
@@ -457,6 +465,7 @@ def run_plan(
     verify_manifest: Path | None = None,
     mir_python: str | None = None,
     cache_mb: float = 128.0,
+    response_mode: str = "compact",
 ) -> tuple[int, dict[str, Any]]:
     started = time.monotonic()
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
@@ -507,12 +516,20 @@ def run_plan(
     client = McpHttpClient(url, timeout=request_timeout)
     client.initialize()
 
+    use_compact = (response_mode == "compact")
     # Bind live document_id, revision, working copy path, and undo stack
-    summary = client.call_tool(
-        "gp8_get_score_summary",
-        ({"document_id": document_id} if document_id else {}),
-        timeout=30.0,
-    )
+    summary_args: dict[str, Any] = {"document_id": document_id} if document_id else {}
+    if use_compact:
+        summary_args["compact"] = True
+    try:
+        summary = client.call_tool("gp8_get_score_summary", summary_args, timeout=30.0)
+    except McpCallError as err:
+        if use_compact and _is_unknown_arg_error(err, "compact"):
+            use_compact = False
+            summary_args.pop("compact", None)
+            summary = client.call_tool("gp8_get_score_summary", summary_args, timeout=30.0)
+        else:
+            raise
     doc_id = document_id or summary.get("documentId") or summary.get("document_id") or prior["last_doc_id"]
     if not doc_id:
         return 2, {"status": "no_document_id", "rollback_state": "zero_writes"}
@@ -589,6 +606,8 @@ def run_plan(
             "request_id": req_id,
             **payload,
         }
+        if use_compact and "response_mode" not in call_args:
+            call_args["response_mode"] = "compact"
 
         journal.append({
             "event": "batch_intent",
@@ -599,7 +618,15 @@ def run_plan(
         })
 
         try:
-            res = client.call_tool("gp8_apply_edits", call_args, timeout=request_timeout)
+            try:
+                res = client.call_tool("gp8_apply_edits", call_args, timeout=request_timeout)
+            except McpCallError as first_err:
+                if use_compact and _is_unknown_arg_error(first_err, "response_mode"):
+                    use_compact = False
+                    call_args.pop("response_mode", None)
+                    res = client.call_tool("gp8_apply_edits", call_args, timeout=request_timeout)
+                else:
+                    raise
         except McpCallError as err:
             if err.is_timeout:
                 rb_state = "unknown_after_timeout"
@@ -782,6 +809,8 @@ def main() -> int:
     parser.add_argument("--verify-manifest", default=None, help="Optional post-run WAV export + compare-batch manifest JSON")
     parser.add_argument("--mir-python", default=None, help="Python executable for mir_probe.py compare-batch")
     parser.add_argument("--cache-mb", type=float, default=128.0, help="Bounded CQT cache size in MiB")
+    parser.add_argument("--response-mode", choices=("compact", "full"), default="compact",
+                        help="MCP response verbosity for summary/apply_edits (default: compact; auto-falls back on older servers)")
     parser.add_argument("--report", default=None, help="Optional JSON report output path")
     args = parser.parse_args()
 
@@ -802,6 +831,7 @@ def main() -> int:
         verify_manifest=Path(args.verify_manifest) if args.verify_manifest else None,
         mir_python=args.mir_python,
         cache_mb=args.cache_mb,
+        response_mode=args.response_mode,
     )
     if args.report:
         rp = Path(args.report)

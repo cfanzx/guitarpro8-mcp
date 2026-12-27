@@ -141,16 +141,29 @@ def _extract_grid_features(
     return bars_out
 
 
+def _dump_json(obj: Any, pretty: bool = False) -> str:
+    if pretty:
+        return json.dumps(obj, ensure_ascii=False, indent=2)
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
 def _extract_fcpe_f0(
-    mono: np.ndarray, sr: int, bar_from: int, bar_dur: float, device: str
+    mono: np.ndarray,
+    sr: int,
+    bar_from: int,
+    bar_dur: float,
+    device: str,
+    fcpe_model: Any = None,
 ) -> list[dict[str, Any]]:
     """Extract 10ms F0 pitch contours and summarize continuous pitch/bend per active segment."""
     import torch
-    import torchfcpe
 
     audio_16k = librosa.resample(mono, orig_sr=sr, target_sr=16000) if sr != 16000 else mono
     audio_t = torch.from_numpy(audio_16k).float().unsqueeze(0).unsqueeze(-1).to(device)
-    model = torchfcpe.spawn_bundled_infer_model(device=device)
+    model = fcpe_model
+    if model is None:
+        import torchfcpe
+        model = torchfcpe.spawn_bundled_infer_model(device=device)
     with torch.no_grad():
         f0 = model.infer(
             audio_t,
@@ -198,7 +211,11 @@ def _extract_fcpe_f0(
 
 
 def _extract_basic_pitch(
-    mono: np.ndarray, sr: int, bar_from: int, bar_dur: float
+    mono: np.ndarray,
+    sr: int,
+    bar_from: int,
+    bar_dur: float,
+    bp_model: Any = None,
 ) -> list[dict[str, Any]]:
     """Run Spotify Basic Pitch (ONNX) on slice and map note events to bar/slot grid."""
     from basic_pitch import ICASSP_2022_MODEL_PATH
@@ -210,7 +227,7 @@ def _extract_basic_pitch(
         sf.write(str(tmp_wav), mono, sr)
         _, _, note_events = predict(
             str(tmp_wav),
-            model_or_model_path=ICASSP_2022_MODEL_PATH,
+            model_or_model_path=bp_model if bp_model is not None else ICASSP_2022_MODEL_PATH,
             onset_threshold=0.5,
             frame_threshold=0.3,
             minimum_note_length=40.0,
@@ -236,48 +253,148 @@ def _extract_basic_pitch(
     return out
 
 
+def probe_one(
+    audio_path: Path,
+    *,
+    role: str,
+    bpm: float,
+    bar_from: int,
+    bar_to: int,
+    beats_per_bar: float = 4.0,
+    offset: float = 0.0,
+    use_f0: bool = False,
+    no_basic_pitch: bool = False,
+    device: str | None = None,
+    bp_model: Any = None,
+    fcpe_model: Any = None,
+) -> dict[str, Any]:
+    bar_dur = (60.0 / bpm) * beats_per_bar
+    t_start = offset + (bar_from - 1) * bar_dur
+    t_end = offset + bar_to * bar_dur
+    dev = device or "cpu"
+    if device is None and use_f0:
+        import torch
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+
+    mono, stereo, sr = _load_slice(audio_path, t_start, t_end, target_sr=22050)
+    result: dict[str, Any] = {
+        "schema": "gp8-mir-probe-1.0",
+        "audio": audio_path.name,
+        "role": role,
+        "bpm": bpm,
+        "offset_sec": offset,
+        "bar_range": [bar_from, bar_to],
+        "slice_sec": [round(t_start, 3), round(t_end, 3)],
+        "device": dev,
+        "grid_features": _extract_grid_features(mono, stereo, sr, bar_from, bar_to, bar_dur),
+    }
+    if not no_basic_pitch:
+        result["basic_pitch_notes"] = _extract_basic_pitch(mono, sr, bar_from, bar_dur, bp_model=bp_model)
+    if use_f0:
+        result["fcpe_f0_contours"] = _extract_fcpe_f0(mono, sr, bar_from, bar_dur, dev, fcpe_model=fcpe_model)
+    return result
+
+
 def cmd_probe(args: argparse.Namespace) -> int:
     audio_path = Path(args.audio)
     if not audio_path.exists():
         print(f"ERROR: audio not found: {audio_path}", file=sys.stderr)
         return 2
 
-    bar_dur = (60.0 / args.bpm) * args.beats_per_bar
-    t_start = args.offset + (args.bar_from - 1) * bar_dur
-    t_end = args.offset + args.bar_to * bar_dur
-    device = "cpu"
-    if args.f0:
-        import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    mono, stereo, sr = _load_slice(audio_path, t_start, t_end, target_sr=22050)
-    result: dict[str, Any] = {
-        "schema": "gp8-mir-probe-1.0",
-        "audio": audio_path.name,
-        "role": args.role,
-        "bpm": args.bpm,
-        "offset_sec": args.offset,
-        "bar_range": [args.bar_from, args.bar_to],
-        "slice_sec": [round(t_start, 3), round(t_end, 3)],
-        "device": device,
-        "grid_features": _extract_grid_features(mono, stereo, sr, args.bar_from, args.bar_to, bar_dur),
-    }
-
-    if not args.no_basic_pitch:
-        result["basic_pitch_notes"] = _extract_basic_pitch(mono, sr, args.bar_from, bar_dur)
-    if args.f0:
-        result["fcpe_f0_contours"] = _extract_fcpe_f0(mono, sr, args.bar_from, bar_dur, device)
+    result = probe_one(
+        audio_path,
+        role=args.role,
+        bpm=args.bpm,
+        bar_from=args.bar_from,
+        bar_to=args.bar_to,
+        beats_per_bar=args.beats_per_bar,
+        offset=args.offset,
+        use_f0=args.f0,
+        no_basic_pitch=args.no_basic_pitch,
+    )
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path.write_text(_dump_json(result, pretty=getattr(args, "pretty", False)), encoding="utf-8")
 
     bp_n = len(result.get("basic_pitch_notes", []))
     f0_n = len(result.get("fcpe_f0_contours", []))
     print(
-        f"OK | role={args.role} | bars={args.bar_from}-{args.bar_to} | device={device} "
+        f"OK | role={args.role} | bars={args.bar_from}-{args.bar_to} | device={result['device']} "
         f"| bp_notes={bp_n} | f0_contours={f0_n} | out={out_path}"
     )
+    return 0
+
+
+def cmd_probe_batch(args: argparse.Namespace) -> int:
+    """Run multiple probe jobs in one Python process, loading Basic Pitch and FCPE models once."""
+    spec = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    jobs = spec if isinstance(spec, list) else spec.get("jobs", [])
+    need_bp = any(not bool(j.get("no_basic_pitch", False)) for j in jobs)
+    need_f0 = any(bool(j.get("f0", False)) for j in jobs)
+
+    bp_model = None
+    if need_bp:
+        from basic_pitch import ICASSP_2022_MODEL_PATH
+        from basic_pitch.inference import Model
+        bp_model = Model(ICASSP_2022_MODEL_PATH)
+
+    device = "cpu"
+    fcpe_model = None
+    if need_f0:
+        import torch
+        import torchfcpe
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        fcpe_model = torchfcpe.spawn_bundled_infer_model(device=device)
+
+    pretty = bool(getattr(args, "pretty", False))
+    results: list[dict[str, Any]] = []
+    for idx, job in enumerate(jobs):
+        ap = Path(job["audio"])
+        if not ap.exists():
+            print(f"ERROR: audio not found for job {idx}: {ap}", file=sys.stderr)
+            return 2
+        res = probe_one(
+            ap,
+            role=str(job.get("role", "generic")),
+            bpm=float(job["bpm"]),
+            bar_from=int(job["bar_from"]),
+            bar_to=int(job["bar_to"]),
+            beats_per_bar=float(job.get("beats_per_bar", 4.0)),
+            offset=float(job.get("offset", 0.0)),
+            use_f0=bool(job.get("f0", False)),
+            no_basic_pitch=bool(job.get("no_basic_pitch", False)),
+            device=device,
+            bp_model=bp_model,
+            fcpe_model=fcpe_model,
+        )
+        out_str = job.get("out")
+        if out_str:
+            op = Path(out_str)
+            op.parent.mkdir(parents=True, exist_ok=True)
+            op.write_text(_dump_json(res, pretty=pretty), encoding="utf-8")
+        results.append({
+            "id": job.get("id", f"probe_{idx + 1}"),
+            "audio": ap.name,
+            "role": res["role"],
+            "bar_range": res["bar_range"],
+            "bp_notes": len(res.get("basic_pitch_notes", [])),
+            "f0_contours": len(res.get("fcpe_f0_contours", [])),
+            "out": out_str or "",
+        })
+
+    summary = {
+        "schema": "gp8-mir-probe-batch-1.0",
+        "device": device,
+        "jobs": len(results),
+        "models_reused": {"basic_pitch": bp_model is not None, "fcpe": fcpe_model is not None},
+        "results": results,
+    }
+    if args.out:
+        op = Path(args.out)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(_dump_json(summary, pretty=pretty), encoding="utf-8")
+    print(f"OK | probe_batch_jobs={len(results)} | device={device}")
     return 0
 
 
@@ -474,7 +591,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     )
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path.write_text(_dump_json(out, pretty=getattr(args, "pretty", False)), encoding="utf-8")
     print(
         f"OK | compared={len(out['all_bars'])} bars (active={out['active_bars']}, "
         f"mean={out['active_mean_cqt']}, p10={out['active_p10_cqt']}) "
@@ -509,7 +626,7 @@ def cmd_compare_batch(args: argparse.Namespace) -> int:
         if job.get("out"):
             op = Path(job["out"])
             op.parent.mkdir(parents=True, exist_ok=True)
-            op.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+            op.write_text(_dump_json(res, pretty=getattr(args, "pretty", False)), encoding="utf-8")
         results.append({
             "id": job.get("id", Path(job["gp_wav"]).stem),
             "passed": res["passed"],
@@ -534,7 +651,7 @@ def cmd_compare_batch(args: argparse.Namespace) -> int:
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        out_path.write_text(_dump_json(summary, pretty=getattr(args, "pretty", False)), encoding="utf-8")
     print(
         f"OK | batch_jobs={len(results)} | all_passed={summary['all_passed']} "
         f"| cache_hits={cache.hits}/{cache.hits + cache.misses}"
@@ -557,7 +674,14 @@ def main() -> int:
     p1.add_argument("--f0", action="store_true", help="Enable torchfcpe 10ms F0 contour extraction")
     p1.add_argument("--no-basic-pitch", action="store_true", help="Skip Basic Pitch (e.g. for drums)")
     p1.add_argument("--out", required=True)
+    p1.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (default compact)")
     p1.set_defaults(func=cmd_probe)
+
+    p1b = sub.add_parser("probe-batch", help="Batch acoustic probe in one process (reuses Basic Pitch & FCPE models)")
+    p1b.add_argument("--manifest", required=True, help="JSON file containing list of probe jobs or {jobs:[...]}")
+    p1b.add_argument("--out", default="", help="Optional summary JSON output path")
+    p1b.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (default compact)")
+    p1b.set_defaults(func=cmd_probe_batch)
 
     p2 = sub.add_parser("compare", help="Per-bar CQT residual comparison between GP8 WAV and ref stem")
     p2.add_argument("--ref", required=True)
@@ -572,12 +696,14 @@ def main() -> int:
     p2.add_argument("--threshold", type=float, default=0.72)
     p2.add_argument("--active-rms", type=float, default=1e-4, help="RMS threshold to classify a bar as active")
     p2.add_argument("--out", required=True)
+    p2.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (default compact)")
     p2.set_defaults(func=cmd_compare)
 
     p3 = sub.add_parser("compare-batch", help="Batch per-bar CQT residual comparison with bounded CQT cache")
     p3.add_argument("--manifest", required=True, help="JSON file containing list of compare jobs or {jobs:[...]}")
     p3.add_argument("--cache-mb", type=float, default=128.0, help="Bounded CQT cache size in MiB")
     p3.add_argument("--out", default="", help="Optional summary JSON output path")
+    p3.add_argument("--pretty", action="store_true", help="Pretty-print JSON output (default compact)")
     p3.set_defaults(func=cmd_compare_batch)
 
     args = parser.parse_args()

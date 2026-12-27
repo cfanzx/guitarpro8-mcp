@@ -1,9 +1,11 @@
 ---
 name: gp8-transcription
 description: >-
-  Guitar Pro 8 MCP (v0.24.1+) 官方配套扒谱、审谱与精修工作流 Skill。覆盖原稿隔离与
-  SHA256 校验、合批补丁编译与 Undo 检查点、单轨/区间无头 WAV 导出、可选声学探针与逐小节
-  CQT 残差验收及 DAW A/B 终听。Use for 扒谱、审谱、精修谱、校对乐谱、GP8 打谱.
+  Guitar Pro 8 MCP (v0.24.1+) 官方配套扒谱、审谱与精修工作流 Skill。覆盖精简 MCP 模式
+  （--compact-schema / --toolset core / compact 响应与字段投影）、原稿隔离与 SHA256 校验、
+  紧凑补丁格式（gp8-compact-patches-1.0）、gp8_batch_runner.py 正式批处理执行器、
+  单轨/区间无头 WAV 导出与 mir_probe.py compare-batch 批量缓存 CQT 残差验收。
+  Use for 扒谱、审谱、精修谱、校对乐谱、GP8 打谱.
 ---
 
 # Guitar Pro 8 MCP — 配套扒谱与审谱精修指南
@@ -18,10 +20,15 @@ description: >-
 
 1. **原稿零污染**：
    - 严禁直接修改原始 `.gp` 文件。开始前记录原稿 SHA256，复制到工作副本（如 `*-v2.gp`）上操作，保存后断言原稿 SHA256 未变。
-2. **GP8 进程与 Undo 栈卫生**：
-   - 若 `GuitarPro.exe` 已在运行，通过 `gp8_get_score_summary` / `gp8_attach` 复用当前会话，不要重复调用 `gp8_open`。
-   - 每次写入后检查 `gp8_apply_edits` 返回的 `undo_remaining` / `undo_low_warning`。GP8 原生 Undo 上限为 **69 步**，每累计约 **45 步**执行一次 `gp8_save` → `gp8_reopen` 检查点。
-   - `gp8_reopen` 后同步更新 `newDocumentId`、`newRevision`（同时兼容 `new_revision`）与 `workingCopyPath`。
+2. **GP8 进程、精简 MCP 模式与 Undo 栈卫生**：
+   - **低 Token 服务端启动建议**：启动 MCP 服务时推荐加 `--compact-schema --toolset core`（或 `mcp/start-mcp-server.ps1 -CompactSchema -Toolset core`），可将初始工具菜单从 ~61.5 KB 压至 ~12.9 KB（仍兼容调用全部 38 个工具）。
+   - **精简读写约定**：
+     - 查总览默认传 `gp8_get_score_summary(compact=true)`（从 ~90–130 KB 压至 ~1.5–3 KB）；
+     - 读小节按需传 `gp8_read_bars(..., fields=["rhythm","notes","techniques"], omit_defaults=true)`；
+     - 写谱默认传 `gp8_apply_edits(..., response_mode="compact")`（保留 `new_revision`/`newRevision`、`undo_remaining`、`warnings` 与备份信息，失败时自动保留完整报错）。
+   - 若 `GuitarPro.exe` 已在运行，通过 `gp8_get_score_summary(compact=true)` / `gp8_attach` 复用当前会话，不要重复调用 `gp8_open`。
+   - 批量写谱一律使用 `gp8_batch_runner.py` 托管动态 Undo 检查点（GP8 原生上限 **69 步**），不要手写临时写谱循环脚本。
+   - 手动执行 `gp8_reopen` 后同步更新 `newDocumentId`、`newRevision`（兼容 `new_revision`）与 `workingCopyPath`。
 3. **GP8 MCP 制谱避坑规范**：
    - **空白小节（0 拍）**：必须先通过 `structure_ops` 执行 `create_beat`（而非旧名 `insert_beat`）建拍再写音符。
    - **Pass-1 / Pass-2 拆批**：Pass-1 写音高与时值；演奏技巧（`slide`、`tie`、`bend`、`hammer_on_pull_off`、`vibrato` 必带 `mode: "slight"|"wide"`、`palm_mute`、`let_ring`）放 Pass-2，确保目标音符已存在。
@@ -37,8 +44,8 @@ description: >-
 
 ## 1. 推荐的 Agent 角色分工（模型无关）
 
-- **主控/执行者（轻量快速模型）**：负责执行 CLI 脚本、音频探针、JSON 切片、`patch_compiler.py` 编译、`gp8_apply_edits` 写入、`gp8_export_wav` 导出与 CQT 残差比对。单次会话建议聚焦 30–50 小节。
-- **分轨审谱员（强推理子代理，最多 3 路并行）**：按音轨分组（如：主唱/歌词、贝斯/鼓组、吉他/键盘），仅接收**裁剪后的紧凑切片**，将详报与补丁 JSON 写入临时目录，向主控回复 ≤ 10 行的精简摘要。
+- **主控/执行者（轻量快速模型）**：负责执行 CLI 脚本、音频探针、JSON 切片、`patch_compiler.py` 编译、`gp8_batch_runner.py` 批处理写入、`gp8_export_wav` 导出与 `mir_probe.py compare-batch` 残差比对。单次会话建议聚焦 30–50 小节。
+- **分轨审谱员（强推理子代理，最多 3 路并行）**：按音轨分组（如：主唱/歌词、贝斯/鼓组、吉他/键盘），仅接收**裁剪后的紧凑切片**，将详报与 **`gp8-compact-patches-1.0` 紧凑补丁 JSON** 写入临时目录，向主控回复 ≤ 10 行的精简摘要。
 
 ---
 
@@ -60,14 +67,18 @@ description: >-
    }
    ```
    检查返回的 `rms`，确认非静音（空轨应为 `0.0`）。
-2. 与对应参考分轨跑逐小节 CQT 余弦相似度：
+2. 用 `mir_probe.py compare-batch` 单进程批量跑多轨/多区间 CQT 对比（内置有界 CQT 缓存，较逐轨启停提速 ~6×，并自动检出漏音/多音/截断）：
    ```bash
-   ${GP8_MIR_PYTHON:-python} <skill-dir>/scripts/mir_probe.py compare \
-     --ref "<stem.wav>" --gp-wav "<scratch>/audit_wav/track5_b1_47.wav" \
-     --bpm 120 --offset 0.0 --bar-from 1 --bar-to 47 --threshold 0.72 \
-     --out "<scratch>/audit/cqt_track5.json"
+   ${GP8_MIR_PYTHON:-python} <skill-dir>/scripts/mir_probe.py compare-batch \
+     --manifest "<scratch>/audit/compare_manifest.json" \
+     --cache-mb 128 --out "<scratch>/audit/cqt_summary.json"
    ```
-   **按活跃小节（有音符）**统计均值与 P10，避免空小节拉低分数造成误判；同时检查 XML 卫生（鼓 MIDI 集合、歌词行偏移、`FF/FFF` 异常力度、拍长溢出）。
+   `compare_manifest.json` 最小格式（支持传数组或 `{"jobs":[...]}`）：
+   ```json
+   {"jobs":[{"id":"t5_b1_47","ref":"<stem.wav>","gp_wav":"<scratch>/audit_wav/track5_b1_47.wav","bpm":120,"offset":0.0,"bar_from":1,"bar_to":47,"threshold":0.72,"out":"<scratch>/audit/cqt_track5.json"}]}
+   ```
+   （单条快速排查也可继续用 `mir_probe.py compare --ref ... --gp-wav ...`。）
+   **按活跃小节（有音符）**统计均值与 P10，并核查 `missing_bars`/`extra_bars`/`truncated_bars` 与 XML 卫生（鼓 MIDI 集合、歌词行偏移、`FF/FFF` 异常力度、拍长溢出）。
 
 ### Step 2：仅对异常区间跑探针与紧凑切片
 1. 针对 Step 1 筛出的 `flagged_bars` 连续异常区间（前后各带 1 小节上下文）跑声学探针：
@@ -86,22 +97,51 @@ description: >-
      --probe "<scratch>/prescreen/guitar_b75_92.json" \
      --out "<scratch>/prescreen/slice_t2_b75_92.json"
    ```
-3. 并行派发最多 3 路分轨审谱子代理，产出 `<group>_report.md` 与 `<group>_patches.json`。
+3. 并行派发最多 3 路分轨审谱子代理，产出 `<group>_report.md` 与 **`gp8-compact-patches-1.0` 紧凑补丁 JSON**（比展开格式缩减 60%–83% 输出 Token，100% 无损）：
+   ```json
+   {
+     "schema": "gp8-compact-patches-1.0",
+     "defaults": {"staff": 1, "voice": 1},
+     "tracks": {
+       "2": {
+         "75": [["set_fret", 0, 3, 5], ["add_note", 1, 2, 7, {"dead": true}]]
+       }
+     }
+   }
+   ```
+   **位置速记表**（末尾均可追加 `{...}` 合并额外字段；未列出的操作如 `vibrato`/`bend`/`set_lyrics`/`set_chord` 直接用标准对象写法，仍自动继承 `defaults`/`track`/`bar`）：
+   - `set_fret` / `add_note` / `set_note`：`[op, beat, stringNumber, fret]`
+   - `delete_note` / `dead_note` / `palm_mute` / `tie`：`[op, beat, stringNumber]`
+   - `slide`：`["slide", beat, stringNumber, type]`
+   - `add_midi` / `add_drum` / `delete_drum`：`[op, beat, midi]`
+   - `set_rhythm`：`["set_rhythm", beat, duration]`；`set_dynamic`：`["set_dynamic", beat, dynamic]`
+   - `clear_beat` / `create_beat` / `remove_beat`：`[op, beat]`
 
-### Step 3：补丁编译与合批写入
-使用 `patch_compiler.py`（纯 Python 标准库）校验、折叠并按 Undo 预算分批：
-```bash
-python <skill-dir>/scripts/patch_compiler.py \
-  --inputs "<scratch>/audit/vox_patches.json" "<scratch>/audit/rhythm_patches.json" "<scratch>/audit/harmony_patches.json" \
-  --out "<scratch>/audit/compiled_plan.json" \
-  --bars-per-batch 8 --undo-checkpoint 45
-```
-- 可选传 `--track-meta <track_meta.json>`，在写入前拦截非弦乐轨误用 `stringNumber`；
-- 编译器自动过滤 `set_lyrics` 白名单字段、折叠 `add_note + dead_note`、将跨小节 `tie` 拆到独立 Pass-2 批次；
-- 按编译计划顺序执行 `gp8_apply_edits` 与 `save_and_restart_gp8` 检查点。
+### Step 3：补丁编译与 `gp8_batch_runner.py` 托管写入
+1. 使用 `patch_compiler.py`（纯标准库，原生兼容标准补丁与 `gp8-compact-patches-1.0`）编译计划（传 `--no-static-checkpoints` 把检查点交给执行器动态控制，避免重复重启）：
+   ```bash
+   python <skill-dir>/scripts/patch_compiler.py \
+     --inputs "<scratch>/audit/vox_patches.json" "<scratch>/audit/rhythm_patches.json" "<scratch>/audit/harmony_patches.json" \
+     --track-meta "<scratch>/prescreen/track_meta.json" \
+     --out "<scratch>/audit/compiled_plan.json" \
+     --bars-per-batch 8 --no-static-checkpoints
+   ```
+   - 编译器自动过滤 `set_lyrics` 白名单字段、拦截非弦乐轨误用 `stringNumber`、折叠 `add_note + dead_note`、将跨小节 `tie` 拆到独立 Pass-2 批次。
+2. 用正式版 `gp8_batch_runner.py` 执行编译计划（默认开启 `--response-mode compact`，内置整计划预检、持久化日志、首错即停、超时不盲重发、动态 Undo 检查点与原稿 SHA256 守卫，并可附带 `--verify-manifest` 自动导出+批量复测）：
+   ```bash
+   python <skill-dir>/scripts/gp8_batch_runner.py \
+     --plan "<scratch>/audit/compiled_plan.json" \
+     --journal "<scratch>/audit/run.journal.jsonl" \
+     --original-gp "<original.gp>" \
+     --track-meta "<scratch>/prescreen/track_meta.json" \
+     --response-mode compact \
+     --report "<scratch>/audit/run_report.json"
+   ```
+   - **断点续传与超时恢复**：修复原因后加 `--resume` 跳过已提交批次；若遇超时退出（`exit=3`），先在 GP8 核对该批是否已落盘，再加 `--resume --ack-unknown-batch <BATCH_ID>=committed|not_applied` 继续（绝不盲重发）。
+   - **可选自动验收清单（`--verify-manifest`）**：`{"items":[{"track":5,"ref":"<stem.wav>","gp_wav":"<out.wav>","bpm":120,"bar_from":1,"bar_to":47}]}`，执行器会先调 `gp8_export_wav` 再自动跑 `mir_probe.py compare-batch`。
 
-### Step 4：二次 CQT 复测与可选 DAW A/B 终听
-1. 对修订轨道重跑 `gp8_export_wav` + `mir_probe.py compare`，输出修复前/后 CQT 对比表。
+### Step 4：二次批量 CQT 复测与可选 DAW A/B 终听
+1. 对修订轨道重跑 `gp8_export_wav` + `mir_probe.py compare-batch`（或在 `gp8_batch_runner.py` 直接挂 `--verify-manifest`），输出修复前/后 CQT 对比表。
 2. 保存工作副本并验证原稿 SHA256 未变。
 3. **人耳终听边界**：自动探针 + 大模型审校通常能稳拿 **80–85%** 的质量（结构、和弦、贝斯律动、鼓件规范、主唱/和声与歌词、明显错音与虚构伴奏清理）；最后 **10–15%**（重失真揉弦/推弦细节、现场抢拍微律动）建议把单轨 WAV 导入 DAW 做左右声道 A/B 试听手修。
 

@@ -22,7 +22,12 @@ from pathlib import Path
 from typing import Any
 
 
-def _extract_gp_bars(gp_path: Path, track_idx: int, bar_from: int, bar_to: int) -> dict[str, Any]:
+def _track_staff_count(track_el: ET.Element) -> int:
+    staves = track_el.findall("./Staves/Staff")
+    return len(staves) if staves else 1
+
+
+def _extract_gp_bars(gp_path: Path, track_idx: int, bar_from: int, bar_to: int, staff_no: int = 1) -> dict[str, Any]:
     with zipfile.ZipFile(gp_path, "r") as zf:
         xml_bytes = zf.read("Content/score.gpif")
     root = ET.fromstring(xml_bytes)
@@ -32,6 +37,11 @@ def _extract_gp_bars(gp_path: Path, track_idx: int, bar_from: int, bar_to: int) 
         raise ValueError(f"track {track_idx} out of range (0..{len(tracks) - 1})")
     track_el = tracks[track_idx]
     track_name = (track_el.findtext("Name") or "").strip()
+    staff_count = _track_staff_count(track_el)
+    if staff_no < 1 or staff_no > staff_count:
+        raise ValueError(f"staff {staff_no} out of range for track {track_idx} (1..{staff_count})")
+    # Multi-staff (Grand Staff) offset: MasterBar/Bars lists one Bar ID per staff in track order.
+    staff_slot_idx = sum(_track_staff_count(t) for t in tracks[:track_idx]) + (staff_no - 1)
 
     bars_by_id = {b.attrib["id"]: b for b in root.findall("./Bars/Bar")}
     voices_by_id = {v.attrib["id"]: v for v in root.findall("./Voices/Voice")}
@@ -45,9 +55,10 @@ def _extract_gp_bars(gp_path: Path, track_idx: int, bar_from: int, bar_to: int) 
     for bar_num in range(bar_from, min(bar_to, len(master_bars)) + 1):
         mb = master_bars[bar_num - 1]
         bar_ids = (mb.findtext("Bars") or "").split()
-        if track_idx >= len(bar_ids):
+        slot_idx = staff_slot_idx if staff_slot_idx < len(bar_ids) else track_idx
+        if slot_idx >= len(bar_ids):
             continue
-        bar_el = bars_by_id.get(bar_ids[track_idx])
+        bar_el = bars_by_id.get(bar_ids[slot_idx])
         if bar_el is None:
             continue
         voice_ids = [vid for vid in (bar_el.findtext("Voices") or "").split() if vid != "-1"]
@@ -82,15 +93,18 @@ def _extract_gp_bars(gp_path: Path, track_idx: int, bar_from: int, bar_to: int) 
                                 props[pname.lower()] = int(val)
                     tie = n_el.find("Tie")
                     if tie is not None:
-                        props["tie"] = {
-                            "origin": tie.attrib.get("origin") == "true",
-                            "dest": tie.attrib.get("destination") == "true",
-                        }
+                        t_orig = tie.attrib.get("origin") == "true"
+                        t_dest = tie.attrib.get("destination") == "true"
+                        if t_orig and t_dest:
+                            props["tie"] = "both"
+                        elif t_orig:
+                            props["tie"] = "origin"
+                        elif t_dest:
+                            props["tie"] = "dest"
                     notes_out.append(props)
                 beat_entry: dict[str, Any] = {
                     "bi": bi,
                     "rhythm": rhythm_val,
-                    "rest": len(notes_out) == 0,
                 }
                 if dots:
                     beat_entry["dots"] = dots
@@ -98,11 +112,17 @@ def _extract_gp_bars(gp_path: Path, track_idx: int, bar_from: int, bar_to: int) 
                     beat_entry["dyn"] = dyn
                 if notes_out:
                     beat_entry["notes"] = notes_out
+                else:
+                    beat_entry["rest"] = True
                 beats_out.append(beat_entry)
             voices_out.append({"voice": v_idx, "beats": beats_out})
         out_bars.append({"bar": bar_num, "voices": voices_out})
 
-    return {"track": track_idx, "name": track_name, "bars": out_bars}
+    out_score: dict[str, Any] = {"track": track_idx, "name": track_name, "bars": out_bars}
+    if staff_count > 1 or staff_no > 1:
+        out_score["staff"] = staff_no
+        out_score["staff_count"] = staff_count
+    return out_score
 
 
 def _slice_probe(probe_path: Path, bar_from: int, bar_to: int) -> dict[str, Any]:
@@ -132,6 +152,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build compact audit slice from .gp XML and mir_probe JSON.")
     parser.add_argument("--gp", required=True, help="Path to working copy .gp file")
     parser.add_argument("--track", type=int, required=True, help="0-based track index")
+    parser.add_argument("--staff", type=int, default=1, help="1-based staff index within track (for multi-staff / Grand Staff)")
     parser.add_argument("--bar-from", type=int, required=True, help="1-based start bar (inclusive)")
     parser.add_argument("--bar-to", type=int, required=True, help="1-based end bar (inclusive)")
     parser.add_argument("--probe", action="append", default=[], help="Optional mir_probe.py JSON path (repeatable)")
@@ -146,7 +167,7 @@ def main() -> int:
     result: dict[str, Any] = {
         "schema": "gp8-audit-slice-1.0",
         "bar_range": [args.bar_from, args.bar_to],
-        "score": _extract_gp_bars(gp_path, args.track, args.bar_from, args.bar_to),
+        "score": _extract_gp_bars(gp_path, args.track, args.bar_from, args.bar_to, staff_no=args.staff),
         "probes": [],
     }
     for p_str in args.probe:
