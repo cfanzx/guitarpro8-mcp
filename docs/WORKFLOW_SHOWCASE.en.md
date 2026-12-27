@@ -35,12 +35,13 @@ Reference Audio Stems (+ Full Mix)
       - Vocals & Lyrics Auditor
       - Bass & Drums Auditor
       - Guitar & Keys Auditor
-        │  Validated & Undo-budgeted patch plan (patch_compiler.py)
+        │  Auditors output gp8-compact-patches-1.0 (-60%–83% output tokens), compiled via patch_compiler.py
         ▼
-[3. GP8 MCP Layer — v0.24.1+]
-  • Guarded batch writes (gp8_apply_edits) with 45-step Undo checkpoints
+[3. GP8 MCP Layer — v0.24.2+ (Compact Mode + C++ Partial Snapshot)]
+  • Launch with --compact-schema --toolset core (-79% tools/list; all 38 tools remain callable)
+  • Formal gp8_batch_runner.py execution (response_mode="compact", journal, stop-on-first-error, dynamic Undo checkpoints)
   • 1–2s isolated single-track / bar-range headless WAV export (gp8_export_wav)
-        │  Active-bar per-bar CQT cosine similarity (mir_probe.py compare)
+        │  Single-process cached batch CQT comparison (mir_probe.py compare-batch, ~6× faster, flags missing/extra/truncated bars)
         ▼
 [4. Human Ear + DAW A/B Layer — Final 10–15%]
   • Load reference stem (Pan L) vs. GP8 exported WAV (Pan R) in a DAW (e.g., Cakewalk Sonar)
@@ -52,8 +53,8 @@ Reference Audio Stems (+ Full Mix)
 ## 3. Key Field Lessons & Honest Boundaries
 
 1. **Funnel Triage Beats Full-Song Dumping**:
-   - Export single-track WAVs via `gp8_export_wav(bar_from, bar_to, track)` and run `mir_probe.py compare` **only over active (non-empty) bars** to flag weak sections.
-   - Probe only flagged ranges (±1 bar context) and pack `<100 KB` slices (`build_audit_slice.py`) with exact 0-based `.gp` XML beat indexes before invoking reasoning subagents.
+   - Export single-track WAVs via `gp8_export_wav(bar_from, bar_to, track)` and run `mir_probe.py compare-batch` (~6× faster with bounded CQT cache) **only over active (non-empty) bars** to flag weak, missing, extra, or truncated bars.
+   - Probe only flagged ranges (±1 bar context) with `mir_probe.py probe-batch` (single-process GPU model reuse), pack `<100 KB` slices (`build_audit_slice.py`) with exact 0-based `.gp` XML beat indexes, have auditors emit `gp8-compact-patches-1.0`, and execute via `patch_compiler.py` + `gp8_batch_runner.py`.
 2. **Overdriven Guitar Solos Need 3-Way Cross-Probing**:
    - In a 16-bar distorted solo test, the guitar stem yielded 38 F0 contours, while the **full mix** recovered **62 contours (+63%)** and **29 contours** had leaked into the `other` stem. Always cross-check guitar stem + full mix + `other` stem on distorted solos.
 3. **GP8 RSE Velocity Noise Trap**:

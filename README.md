@@ -15,6 +15,8 @@
 
 **让任意支持 MCP（Model Context Protocol）的 AI Agent 直接读写 Guitar Pro 8 乐谱、施加全套演奏技巧、调整 RSE 音色与效果器，并无弹窗导出 WAV 音频。**
 
+> **English Quick Links**: Native Guitar Pro 8 MCP server (`v0.24.2` / `m25-0.19.2`, zero GUI clicking, 38 tools, 69 score ops, token-lean mode `-79%–97%`, C++ partial snapshot `4.9×` faster) — [English Companion Skill](skills/gp8-transcription/SKILL.en.md) · [English Workflow Showcase](docs/WORKFLOW_SHOWCASE.en.md) · [Architecture & Roadmap](docs/ARCHITECTURE.md)
+
 不同于脆弱的模拟键鼠脚本，本项目通过进程内 C++17 处理器（`Gp8HandM25.dll`）直接调用 Guitar Pro 8 的原生 `GPCore` 与 `GPRSE` 接口，经由 Windows Named Pipe 桥接到标准 **MCP Streamable HTTP** 服务端。所有写谱操作均进入 GP8 原生 Undo 栈，默认在工作副本中安全隔离执行，绝不破坏你的原稿。
 
 > **通用客户端兼容**：遵循标准 MCP JSON-RPC 2.0 over Streamable HTTP（支持协议版本 `2025-06-18` / `2025-03-26` / `2024-11-05`），不绑定特定客户端，**Claude Code、Cursor、Windsurf、Codex、Antigravity** 或任意自研 MCP 客户端均可直接连接。
@@ -30,8 +32,20 @@
 核心设计原则：
 - **零键鼠模拟（Zero GUI Clicking）**：直接驱动 `GPCore.dll` / `GPRSE.dll` 原生对象模型，在 Qt GUI 线程安全执行，不抢焦点、不依赖窗口坐标。
 - **原子批处理 + 原生撤销（Atomic Macro + Native Undo）**：单次 `gp8_apply_edits` 可合并多条结构/音符/奏法编辑为一个原生 `CommandStack` 宏（1 步 `Ctrl+Z` 完整回退），并返回 `undo_remaining` 预警。
+- **低 Token 与原生高性能（`v0.24.2` 新增）**：可选 `--compact-schema --toolset core` 启动（菜单减重 79%，38 工具仍全放行），读写与目录接口全支持 `compact` 精简模式（单次省流 55%–97%），C++ 侧内置安全局部增量快照（写后快照 **2.5 ms，提速 4.9×** 且与全量 `rev3` 哈希逐位一致）。
 - **工作副本隔离与安全门禁（Fail-Closed Safety）**：`gp8_open` 默认复制工作副本打开，保护源文件；版本/哈希门禁（`gp8_version_gate`）锁定目标 `GuitarPro.exe 8.1.5.31`；混音自动化冲突与高危清空操作均需显式确认。
 - **单一事实来源（SSOT Capability Catalog）**：`catalog/capabilities.registry.json` 与 `catalog/amoverloud-effects-catalog.json` 驱动参数校验与自发现工具，Agent 可随时查询每个操作的参数契约与示例。
+
+### `v0.24.2` 实测省流与提速亮点（100% 向后兼容）
+
+| 维度 | 默认全量 | 开启精简 / 2B 优化后 | 实测收益 |
+|---|---:|---:|:---:|
+| **工具菜单 (`tools/list`)** | 61.5 KB（38 工具） | **12.9 KB**（`--compact-schema --toolset core`，38 工具仍全可调） | **-79.0%** |
+| **总览 (`gp8_get_score_summary`)** | 84.5 KB | **6.2 KB**（`compact=true`，按变化点输出） | **-92.6%** |
+| **读小节 (`gp8_read_bars`)** | 40.2 KB | **2.7 KB**（`fields` + `omit_defaults=true`） | **-93.3%** |
+| **写谱 (`gp8_apply_edits`)** | 5.0–466 KB | **0.8–1.3 KB**（C++ 原生 `response_mode="compact"`，失败仍返全量报错） | **-73% ~ -97%** |
+| **写后快照耗时（C++ DLL）** | 12.2 ms（全曲） | **2.5 ms**（安全局部增量快照，与全量 `rev3` 逐位一致） | **4.9× 提速** |
+| **配套扒谱离线链** | 逐轨启停 / 展开补丁 | `gp8-compact-patches-1.0` + `gp8_batch_runner.py` + `mir_probe.py compare-batch`/`probe-batch` | **补丁 -83% · 对比 6.2×** |
 
 ---
 
@@ -133,10 +147,10 @@ powershell -ExecutionPolicy Bypass -File mcp\start-mcp-server.ps1 -Port 53125 -C
 5. 无弹窗导出 WAV：`gp8_export_wav(document_id="<documentId>", output_path="C:\\Music\\out.wav")`（支持可选 `bar_from`/`bar_to` 区间与 `track` 单轨隔离导出）——`output_path` 须以 `.wav` 结尾，默认 `ensure_parent=true` 自动创建缺失父目录；目标已存在时默认拒绝覆盖，需传 `overwrite=true`。
 6. 确认无误后调用 `gp8_save(document_id="<documentId>")`：它只保存当前工作副本（`workingCopyPath` / `savePath`，位于 `%TEMP%\gp8-m25-...`），不会覆盖原稿 `sourcePath`；如需更新原稿，请手动把 `savePath` 复制回原位置。文档无未保存改动时默认返回 `save_not_dirty`，可显式传 `force=true`。
 
-### 5. 官方配套扒谱 / 审谱 Skill（低 Token 闭环工作流）
+### 5. 官方配套扒谱 / 审谱 Skill 与实战分享（低 Token 闭环工作流）
 
-仓库内置开箱即用的配套 Skill（[中文 SKILL.md](skills/gp8-transcription/SKILL.md) | [English SKILL.en.md](skills/gp8-transcription/SKILL.en.md)），覆盖整套低 Token 扒谱与校对流水线：
-- **纯标准库脚本**：[build_audit_slice.py](skills/gp8-transcription/scripts/build_audit_slice.py)（XML 紧凑切片）、[patch_compiler.py](skills/gp8-transcription/scripts/patch_compiler.py)（原生支持 `gp8-compact-patches-1.0` 无损紧凑补丁，缩减 60%–83% 输出 Token）、[gp8_batch_runner.py](skills/gp8-transcription/scripts/gp8_batch_runner.py)（整计划预检、持久化日志、首错即停、动态 Undo 检查点与原稿 SHA256 守卫，默认 `compact` 模式且兼容旧版服务端自动降级）；
+仓库内置开箱即用的配套 Skill（[中文 SKILL.md](skills/gp8-transcription/SKILL.md) | [English SKILL.en.md](skills/gp8-transcription/SKILL.en.md)），并附有 9 轨 98 小节真实曲目的个人工作流分享与开源项目致谢（[中文实战案例](docs/WORKFLOW_SHOWCASE.md) | [English Showcase](docs/WORKFLOW_SHOWCASE.en.md)）：
+- **纯标准库脚本**：[build_audit_slice.py](skills/gp8-transcription/scripts/build_audit_slice.py)（XML 紧凑切片，支持双谱表 `--staff`）、[patch_compiler.py](skills/gp8-transcription/scripts/patch_compiler.py)（原生支持 `gp8-compact-patches-1.0` 无损紧凑补丁，缩减 60%–83% 输出 Token）、[gp8_batch_runner.py](skills/gp8-transcription/scripts/gp8_batch_runner.py)（整计划预检、持久化日志、首错即停、动态 Undo 检查点与原稿 SHA256 守卫，默认 `compact` 模式且兼容旧版服务端自动降级）；
 - **可选声学探针**：[mir_probe.py](skills/gp8-transcription/scripts/mir_probe.py)（`compare-batch` 有界 CQT 缓存提速 ~6×、`probe-batch` 单进程模型复用提速 3×–5×，默认紧凑 JSON 输出，自动检出漏音/多音/截断，依赖见 [requirements-mir.txt](skills/gp8-transcription/requirements-mir.txt)）。
 
 ---

@@ -35,12 +35,13 @@
       - 主唱与歌词审谱员
       - 贝斯与鼓组审谱员
       - 吉他与键盘审谱员
-        │  经校验与 Undo 预算分批的补丁计划（patch_compiler.py）
+        │  审谱子代理输出 gp8-compact-patches-1.0 紧凑补丁（输出 Token -60%~83%），经 patch_compiler.py 编译
         ▼
-【3. GP8 MCP 制谱与验收层 —— v0.24.1+】
-  • 守卫式合批写入（gp8_apply_edits），每 45 步自动触发保存/重启检查点
+【3. GP8 MCP 制谱与验收层 —— v0.24.2+（精简模式 + C++ 局部增量快照）】
+  • 启动推荐 --compact-schema --toolset core（工具菜单 -79%，38 工具仍全放行）
+  • 正式执行器 gp8_batch_runner.py 托管写入（response_mode="compact"、持久化日志、首错即停、动态 Undo 检查点）
   • 1~2 秒单轨/局部区间无头 WAV 导出（gp8_export_wav，零污染原谱 Solo/Mute）
-        │  按活跃小节计算逐小节 CQT 余弦相似度（mir_probe.py compare）
+        │  单进程有界缓存批量 CQT 对比（mir_probe.py compare-batch，提速 ~6×，自动检出漏音/多音/截断）
         ▼
 【4. 人耳 + DAW A/B 终听层 —— 最后 10~15%】
   • 在 DAW（如 Cakewalk Sonar）中将原分轨（左声道）与 GP8 导出 WAV（右声道）对轨对比
@@ -52,8 +53,8 @@
 ## 三、实战踩坑与关键经验
 
 1. **漏斗式筛查远胜“全曲硬塞”**：
-   - 先用 `gp8_export_wav(bar_from, bar_to, track)` 秒级导出单轨 WAV，再用 `mir_probe.py compare` **仅按活跃（非空）小节**计算 CQT 相似度，定位出异常区间。
-   - 只对异常区间（±1 小节上下文）跑 GPU 探针，并用 `build_audit_slice.py` 结合 `.gp` XML 里的精确 0-based 拍号索引压成 `<100 KB` 切片再喂给强推理子代理，准确率和成本收益比最高。
+   - 先用 `gp8_export_wav(bar_from, bar_to, track)` 秒级导出单轨 WAV，再用 `mir_probe.py compare-batch`（有界 CQT 缓存提速 ~6×）**仅按活跃（非空）小节**计算相似度并自动检出漏音/多音/截断，定位出异常区间。
+   - 只对异常区间（±1 小节上下文）跑 `mir_probe.py probe-batch`（单进程复用 GPU 模型），并用 `build_audit_slice.py` 结合 `.gp` XML 里的精确 0-based 拍号索引压成 `<100 KB` 切片再喂给强推理子代理；子代理产出 `gp8-compact-patches-1.0` 紧凑补丁，交给 `patch_compiler.py` + `gp8_batch_runner.py` 托管落盘，准确率和成本收益比最高。
 2. **过载吉他 Solo 必须“三路交叉探针”**：
    - 实测 16 小节失真 Solo 中，纯吉他分轨仅检出 38 段 F0 轨迹，而**原曲混音**检出 **62 段（+63%）**，且有 **29 段**被分轨模型误切进了“其他（other）”分轨。遇到高密度失真 Solo 时，必须同时跑原曲混音与 `other` 分轨交叉核对。
 3. **GP8 RSE 力度杂音陷阱**：
