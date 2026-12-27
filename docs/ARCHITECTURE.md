@@ -1,4 +1,4 @@
-# Guitar Pro 8 MCP — 系统结构、执行逻辑与优化路线（`v0.24.1`）
+# Guitar Pro 8 MCP — 系统结构、执行逻辑与优化路线（`v0.24.2`）
 
 > 本文件面向开发与协作者，统一沉淀当前系统的分层逻辑、实测性能与上下文瓶颈、未来功能扩展接口，以及经真实日志与音频复测校准后的 `P0–P3` 优化路线。
 
@@ -21,7 +21,7 @@ AI Agent / 本地批处理脚本
    └── gp8_transport.py        : Windows Named Pipe 客户端、协议帧、重试与响应标准化
    │  Windows Named Pipe (41 条命令：32 条正式 + 8 条 test_* + help)
    ▼
-[2] C++17 进程内原生处理器 (src/，单编译单元 Gp8HandM25.dll m25-0.19.1)
+[2] C++17 进程内原生处理器 (src/，单编译单元 Gp8HandM25.dll m25-0.19.2)
    ├── Gp8HandM25.cpp              : Pipe 服务、GUI 线程派发、apply_edits、Undo/Redo、F17 门禁
    ├── slices/gp8_rva_8_1_5_31.h   : Guitar Pro 8.1.5.31 (x64) RVA 偏移表
    ├── slices/gp8_snapshot_diff.inl: rev3 快照采集与写后 diff 校验
@@ -48,7 +48,7 @@ AI Agent / 本地批处理脚本
 
 ### 1. 静态体积与上下文开销
 - **MCP `tools/list` 总计**：约 **64.7 KB**（38 工具），其中 `gp8_apply_edits` 单工具占 **24.1 KB（37.3%）**，顶层与嵌套纯文字说明占 **36.2 KB**。
-- **公共说明 `SERVER_INSTRUCTIONS`**：已从 5,257 B 精简至约 1.3 KB 并同步版本号至 `m25-0.19.1`。
+- **公共说明 `SERVER_INSTRUCTIONS`**：已从 5,257 B 精简至约 1.3 KB 并同步版本号至 `m25-0.19.2`。
 - **绝对禁止整读的 4 个大文件**：`src/Gp8HandM25.cpp`（11,451 行 / 568 KB）、`catalog/amoverloud-effects-catalog.json`（330 KB）、`catalog/capabilities.registry.json`（329 KB）、`mcp/gp8_tool_schemas.py`（180 KB）。开发期务必按 [CODE_MAP.md](CODE_MAP.md) 切片读取或用 Python 脚本查询。
 
 ### 2. 真实作业瓶颈分布（两轮 98 小节多轨实测）
@@ -86,7 +86,7 @@ AI Agent / 本地批处理脚本
 | **P0-2** | 正式版批处理执行器（`gp8_batch_runner.py`） | 取代临时脚本：整计划预检、持久化状态日志、首错即停、超时不盲重发、动态 Undo 检查点（取消重复重启）、原稿 SHA-256 守卫、可选导出+批量缓存 CQT 验收 | **已完成并单测通过** |
 | **P1-1** | 建立主会话 + 子代理真实 Token/耗时账本 | 统计输入/缓存命中/输出 Token 与各阶段墙钟时间，作为降本基线 | 待推进 |
 | **P1-2** | 紧凑补丁格式（审谱子代理无损压缩输出） | `gp8-compact-patches-1.0` 继承 `track/bar/voice` 与位置速记布局（100% 无损往返，体积缩减 60%–83%），`patch_compiler.py` 已原生支持编译与互转 | **已完成并单测通过** |
-| **P1-3** | MCP 可选精简模式与读谱字段投影 | 保留完整默认模式，新增精简 Schema 开关、`gp8_apply_edits` 精简返回（保留事务/Undo/警告）与 `gp8_read_bars` `fields` 投影 | 待推进 |
+| **P1-3** | MCP 可选精简模式、目录精简与 C++ 局部增量快照 | 保留完整默认模式，新增 `--compact-schema` + `--toolset core`（61.5 KB → 12.9 KB，-79%，38 工具仍全放行）、目录工具 `compact=true`（-65%–90%）、C++ 原生 `response_mode="compact"` + 可扩展 `key=value` 管道选项 + `timing_ms` 剖析 + 安全局部增量快照（与全量快照 `rev3` 一致）、`gp8_get_score_summary(compact=true)`（-97%+）、`gp8_read_bars` `fields`/`omit_defaults`（-75%–89%）及 `mir_probe.py probe-batch` | **已完成并单测/真机验证通过** |
 | **P2** | 新歌/大段空白：GP8 模板 + GPIF 直生成 `.gp` 初稿（16 小节原型） | 仅用于从零建谱，验证打开→保存→重开→导出 WAV 完整往返；已有复杂谱继续走 MCP 原生编辑 | 待推进 |
 | **P2+** | `v0.25.0` 乐谱能力扩展 | 接入已逆向的轨道增删/复制/交换、调弦/Capo、双谱表（Grand Staff） | 按需排期 |
 | **P3** | C++ 局部快照优化 & 主文件拆分 | 先补分项耗时剖析再决定局部快照方案；纯重构提交与功能开发隔离 | 暂缓 |

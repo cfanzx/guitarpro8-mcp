@@ -7,7 +7,8 @@ param(
     [string]$DllName = 'Gp8HandM25.dll',
     [switch]$AllowExistingGuitarPro,
     [int]$WaitMainWindowSeconds = 90,
-    [int]$WaitGuiReadySeconds = 20
+    [int]$WaitGuiReadySeconds = 20,
+    [int]$PostWindowSettleMs = 800
 )
 if (-not $WorkDir) { $WorkDir = $PSScriptRoot }
 if (-not $WorkDir) { $WorkDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -69,14 +70,23 @@ try {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $mainHwnd = [IntPtr]::Zero
     while ($sw.Elapsed.TotalSeconds -lt $WaitMainWindowSeconds) {
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 150
         $proc.Refresh()
         if ($proc.HasExited) { throw "GP8 exited before main window, exit=$($proc.ExitCode)" }
         if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $mainHwnd = $proc.MainWindowHandle; break }
     }
     if ($mainHwnd -eq [IntPtr]::Zero) { throw "main window not found within $WaitMainWindowSeconds s" }
     Write-Output ("main_window_handle=0x{0:X} after {1:N1}s title={2}" -f [int64]$mainHwnd, $sw.Elapsed.TotalSeconds, $proc.MainWindowTitle)
-    Start-Sleep -Seconds 3
+    if ($PostWindowSettleMs -gt 0) {
+        Start-Sleep -Milliseconds $PostWindowSettleMs
+    }
+    $swSettle = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($swSettle.ElapsedMilliseconds -lt 2500) {
+        $proc.Refresh()
+        if ($proc.HasExited) { throw "GP8 exited during post-window settle, exit=$($proc.ExitCode)" }
+        if ($proc.Responding) { break }
+        Start-Sleep -Milliseconds 100
+    }
     $proc.Refresh()
     Write-Output ("pid={0} title={1} responding={2}" -f $proc.Id, $proc.MainWindowTitle, $proc.Responding)
 
@@ -87,7 +97,7 @@ try {
     $ready = $false
     $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw2.Elapsed.TotalSeconds -lt $WaitGuiReadySeconds) {
-        Start-Sleep -Milliseconds 300
+        Start-Sleep -Milliseconds 100
         if (Test-Path -LiteralPath $logPath) {
             $content = Get-Content -LiteralPath $logPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             if ($content -and $content -match 'guiReady=1') { $ready = $true; break }

@@ -2,7 +2,10 @@
 param(
     [int]$Port = 53125,
     [string]$OutDir = '',
-    [string]$Python = ''
+    [string]$Python = '',
+    [switch]$CompactSchema,
+    [ValidateSet('full', 'core')]
+    [string]$Toolset = 'full'
 )
 if (-not $OutDir) { $OutDir = $PSScriptRoot }
 if (-not $OutDir) { $OutDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -35,6 +38,8 @@ $errLog = Join-Path $OutDir 'mcp-server.err.log'
 if (Test-Path -LiteralPath $outLog) { Remove-Item -LiteralPath $outLog -Force }
 if (Test-Path -LiteralPath $errLog) { Remove-Item -LiteralPath $errLog -Force }
 $argList = @("`"$script`"", '--port', "$Port", '--log', "`"$(Join-Path $OutDir 'mcp-server-log.jsonl')`"")
+if ($CompactSchema) { $argList += '--compact-schema' }
+if ($Toolset -ne 'full') { $argList += @('--toolset', $Toolset) }
 $proc = Start-Process -FilePath $Python -ArgumentList $argList -WorkingDirectory $OutDir -WindowStyle Hidden `
     -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
 Set-Content -LiteralPath $pidPath -Value "$($proc.Id)" -Encoding ASCII
@@ -57,6 +62,8 @@ $state = [ordered]@{
     stdout_log = $outLog
     stderr_log = $errLog
     started_at = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss.fff')
+    compact_schema = [bool]$CompactSchema
+    toolset = $Toolset
     listening = $listening
 }
 $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutDir 'mcp-server.json') -Encoding UTF8

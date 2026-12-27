@@ -3280,6 +3280,8 @@ struct ApplyReq {
     std::vector<int> voices;
     std::vector<ApplyEdit> edits;
     std::vector<StructOp> structureOps;
+    std::string responseMode = "full";   // full | compact
+    std::string snapshotScope = "auto";  // auto | full
     std::string rawKey;
 };
 
@@ -4032,9 +4034,9 @@ static bool parseW1Extra(const std::string &op, const std::string &extra, ApplyE
 static bool parseApplyEdits(const std::string &arg, ApplyReq &req, std::string &err)
 {
     std::vector<std::string> t = splitTokens(arg);
-    if (t.size() != 9 && t.size() != 10) {
-        err = "apply_edits needs 9 or 10 arguments: <document_id> <expected_revision> <request_id> <undo_policy> "
-              "<tracksSpec> <barFrom-barTo> <staffsSpec> <voicesSpec> <editsSpec|-> [structureSpec]";
+    if (t.size() < 9 || t.size() > 11) {
+        err = "apply_edits needs 9..11 arguments: <document_id> <expected_revision> <request_id> <undo_policy> "
+              "<tracksSpec> <barFrom-barTo> <staffsSpec> <voicesSpec> <editsSpec|-> [structureSpec|-] [opts]";
         return false;
     }
     req.docId = t[0];
@@ -4234,9 +4236,29 @@ static bool parseApplyEdits(const std::string &arg, ApplyReq &req, std::string &
             req.edits.push_back(e);
         }
     }
-    if (t.size() == 10 && t[9] != "-" && !t[9].empty()) {
+    if (t.size() >= 10 && t[9] != "-" && !t[9].empty()) {
         if (!parseStructureSpec(t[9], req.structureOps, err))
             return false;
+    }
+    if (t.size() == 11 && t[10] != "-" && !t[10].empty()) {
+        std::vector<std::string> opts = splitBy(t[10], ',');
+        for (size_t oi = 0; oi < opts.size(); ++oi) {
+            if (opts[oi].empty()) continue;
+            size_t eq = opts[oi].find('=');
+            if (eq == std::string::npos) { err = "invalid_option"; return false; }
+            std::string ok_k = lowerCopy(opts[oi].substr(0, eq));
+            std::string ok_v = lowerCopy(opts[oi].substr(eq + 1));
+            if (ok_k == "response_mode") {
+                if (ok_v != "full" && ok_v != "compact") { err = "invalid_response_mode"; return false; }
+                req.responseMode = ok_v;
+            } else if (ok_k == "snapshot_scope") {
+                if (ok_v != "auto" && ok_v != "full") { err = "invalid_snapshot_scope"; return false; }
+                req.snapshotScope = ok_v;
+            } else {
+                err = "unknown_option:" + ok_k;
+                return false;
+            }
+        }
     }
     if (req.edits.empty() && req.structureOps.empty()) { err = "no_edits"; return false; }
     if (!req.structureOps.empty() && req.undoPolicy == "single_macro") {
@@ -5139,7 +5161,21 @@ static std::string doApplyEdits(const ApplyReq &req)
                          "a previous SEH recovery could not prove a clean macro stack; call gp8_stack_state "
                          "(macroDepth must be 0) before writing again");
 
+    auto qpcNow = []() -> int64_t {
+        LARGE_INTEGER li;
+        QueryPerformanceCounter(&li);
+        return (int64_t)li.QuadPart;
+    };
+    LARGE_INTEGER qpcFreqLi;
+    QueryPerformanceFrequency(&qpcFreqLi);
+    const double qpcToMs = (qpcFreqLi.QuadPart > 0) ? (1000.0 / (double)qpcFreqLi.QuadPart) : 0.0;
+    auto qpcMs = [&](int64_t t0, int64_t t1) -> double {
+        return (t1 > t0) ? ((double)(t1 - t0) * qpcToMs) : 0.0;
+    };
+    int64_t tTotal0 = qpcNow();
+    int64_t tBefore0 = qpcNow();
     std::shared_ptr<Snapshot> before = makeSnapshot();
+    double msBeforeSnap = qpcMs(tBefore0, qpcNow());
     if (!before || !before->ok) {
         std::string o = "{\"ok\":false,\"cmd\":\"apply_edits\",\"error\":\"snapshot_failed\",\"rootError\":";
         appendJsonString(o, before ? before->error : "null_snapshot");
@@ -5667,7 +5703,39 @@ static std::string doApplyEdits(const ApplyReq &req)
     }
 
     // 3) Backup the on-disk .gp before touching the model.
+    int64_t tBk0 = qpcNow();
     BackupInfo bk = makeBackupFile(before->path, curDoc, ci.idoc);
+    double msBackup = qpcMs(tBk0, qpcNow());
+    SnapshotRescanFilter partialFilter;
+    bool canPartial = false;
+    if (req.snapshotScope != "full" && !req.allTracks && !req.tracks.empty() && before->globalBarCount > 0) {
+        canPartial = true;
+        for (size_t i = 0; i < req.edits.size(); ++i) {
+            const std::string &op = req.edits[i].op;
+            if (op == "setlyrics" || op == "setrepeat" || op == "setaltendings" ||
+                op == "setdirection" || op == "settripletfeel" || op == "settempoauto" ||
+                op == "seh" || op == "seh_after_end" || op == "sleep") {
+                canPartial = false;
+                break;
+            }
+        }
+        if (canPartial) {
+            for (size_t i = 0; i < req.structureOps.size(); ++i) {
+                const std::string &op = req.structureOps[i].op;
+                if (op != "createbeat" && op != "removebeat") {
+                    canPartial = false;
+                    break;
+                }
+            }
+        }
+        if (canPartial) {
+            partialFilter.tracks = req.tracks;
+            partialFilter.barFrom = (req.barFrom > 1) ? (req.barFrom - 1) : 1;
+            int gbc = (int)before->globalBarCount;
+            partialFilter.barTo = (req.barTo < gbc) ? (req.barTo + 1) : gbc;
+        }
+    }
+    int64_t tExec0 = qpcNow();
     if (bk.level == "none") {
         std::string o = "{\"ok\":false,\"cmd\":\"apply_edits\",\"error\":\"backup_unavailable\",\"detail\":";
         appendJsonString(o, bk.detail);
@@ -6027,7 +6095,12 @@ static std::string doApplyEdits(const ApplyReq &req)
             rec.undoCountAfter = ucAfterWave;
             recordRequestProgress(req.requestId, rec);
         }
-        cur = makeSnapshotEx(false);
+        if (canPartial) {
+            bool wavePartial = false;
+            cur = makePartialSnapshot(*cur, partialFilter, false, &wavePartial);
+        } else {
+            cur = makeSnapshotEx(false);
+        }
         if (!cur || !cur->ok) {
             std::string o = "{\"ok\":false,\"cmd\":\"apply_edits\",\"error\":\"structure_post_read_failed\",\"waveIndex\":" +
                             std::to_string((unsigned long long)wi) + ",\"detail\":";
@@ -8437,7 +8510,14 @@ static std::string doApplyEdits(const ApplyReq &req)
     }
 
     // 7) Re-read and verify (fail closed if the post snapshot cannot be built).
-    std::shared_ptr<Snapshot> after = makeSnapshot();
+    double msExecute = qpcMs(tExec0, qpcNow());
+    int64_t tAfter0 = qpcNow();
+    bool afterUsedPartial = false;
+    std::shared_ptr<Snapshot> after = canPartial
+        ? makePartialSnapshot(*before, partialFilter, true, &afterUsedPartial)
+        : makeSnapshot();
+    double msAfterSnap = qpcMs(tAfter0, qpcNow());
+    int64_t tVerify0 = qpcNow();
     if (!after || !after->ok) {
         std::string o = "{\"ok\":false,\"cmd\":\"apply_edits\",\"error\":\"post_snapshot_failed\",\"rootError\":";
         appendJsonString(o, after ? after->error : "null_snapshot");
@@ -9153,6 +9233,8 @@ static std::string doApplyEdits(const ApplyReq &req)
     bool cursorMatch = cursorCaptured && cursorRestored && cursorStateSame(cursorBefore, cursorAfterRestore);
 
     // 8) Build the response.
+    double msVerify = qpcMs(tVerify0, qpcNow());
+    int64_t tSer0 = qpcNow();
     unsigned stepsAdded = g_tx.structureUndoSteps + g_tx.contentCommitted;
     unsigned contentSteps = (commandCount > 0) ? 1u : 0u;
     unsigned structureSteps = g_tx.structureUndoSteps;
@@ -9166,8 +9248,19 @@ static std::string doApplyEdits(const ApplyReq &req)
     rec.outcome = "committed";
     recordRequestProgress(req.requestId, rec);
 
-    std::string o = "{\"ok\":true,\"cmd\":\"apply_edits\",\"dll\":\"Gp8HandM25\",\"dllVersion\":";
-    appendJsonString(o, kDllVersion);
+    bool effBeforeOk = cursorCaptured && cursorBefore.effectiveSoundOk;
+    bool effAfterOk = cursorCaptured && cursorAfterRestore.effectiveSoundOk;
+    bool effSame = effBeforeOk && effAfterOk && cursorBefore.effectiveSound == cursorAfterRestore.effectiveSound;
+    unsigned undoRemaining = maximumUndo > undoAfter ? (maximumUndo - undoAfter) : 0;
+    const bool compactResp = (req.responseMode == "compact");
+
+    std::string o = "{\"ok\":true,\"cmd\":\"apply_edits\"";
+    if (compactResp) {
+        o += ",\"response_mode\":\"compact\"";
+    } else {
+        o += ",\"dll\":\"Gp8HandM25\",\"dllVersion\":";
+        appendJsonString(o, kDllVersion);
+    }
     o += ",\"pid\":" + std::to_string((unsigned long)GetCurrentProcessId());
     o += ",\"documentId\":";
     appendJsonString(o, curDoc);
@@ -9179,50 +9272,59 @@ static std::string doApplyEdits(const ApplyReq &req)
     o += ",\"noop_count\":" + std::to_string(noopCount);
     o += ",\"structure_applied\":" + std::to_string(structureApplied);
     o += ",\"structure_ops_total\":" + std::to_string((unsigned long long)effStructOps.size());
-    o += ",\"structure_commands\":" + std::to_string((unsigned long long)g_tx.structureCommands);
     o += ",\"structure_waves\":" + std::to_string((unsigned long long)waves.size());
-    o += ",\"structure_wave_steps\":" + std::to_string((unsigned long)structureSteps);
-    o += ",\"structure_sound_effective\":";
-    if (hasStructureCreate)
-        o += structureSoundKnown ? std::to_string((unsigned long)structureSoundEffective) : std::string("null");
-    else
-        o += "null";
-    o += ",\"structure_sound_policy\":\"create_beat requires effective nextInsertSound()==0 (selection-dependent; otherwise fail-closed)\"";
-    o += ",\"hidden_fields_in_revision\":true";
     o += ",\"total_applied\":" + std::to_string(appliedCount + structureApplied);
-    o += ",\"content_macro_commands\":" + std::to_string((unsigned long long)commandCount);
-    o += ",\"phases\":[{\"name\":\"structure\",\"ops\":" + std::to_string(structureApplied) +
-         ",\"waves\":" + std::to_string((unsigned long long)waves.size()) +
-         ",\"undo_steps_added\":" + std::to_string(structureSteps) +
-         "},{\"name\":\"content\",\"edits\":" + std::to_string(appliedCount) +
-         ",\"undo_steps_added\":" + std::to_string(contentSteps) + "}]";
-    bool effBeforeOk = cursorCaptured && cursorBefore.effectiveSoundOk;
-    bool effAfterOk = cursorCaptured && cursorAfterRestore.effectiveSoundOk;
-    bool effSame = effBeforeOk && effAfterOk && cursorBefore.effectiveSound == cursorAfterRestore.effectiveSound;
-    o += ",\"cursor\":{\"captured\":";
-    o += cursorCaptured ? "true" : "false";
-    o += ",\"restored\":";
-    o += cursorRestored ? "true" : "false";
-    o += ",\"matches_before\":";
-    o += cursorMatch ? "true" : "false";
-    o += ",\"raw_matches_before\":";
-    o += cursorMatch ? "true" : "false";
-    o += ",\"effective_sound_before\":";
-    o += effBeforeOk ? std::to_string((unsigned long)cursorBefore.effectiveSound) : std::string("null");
-    o += ",\"effective_sound_after\":";
-    o += effAfterOk ? std::to_string((unsigned long)cursorAfterRestore.effectiveSound) : std::string("null");
-    o += ",\"effective_sound_matches\":";
-    o += effSame ? "true" : "false";
-    o += ",\"selection_restored\":false";
-    o += ",\"defaults_applied\":";
-    o += cursorCaptured ? "true" : "false";
-    o += ",\"before\":";
-    o += cursorStateJson(cursorBefore);
-    o += ",\"after_writes\":";
-    o += cWritesOk ? cursorStateJson(cursorWrites) : std::string("null");
-    o += ",\"after_restore\":";
-    o += cursorCaptured ? cursorStateJson(cursorAfterRestore) : std::string("null");
-    o += "}";
+    if (!compactResp) {
+        o += ",\"structure_commands\":" + std::to_string((unsigned long long)g_tx.structureCommands);
+        o += ",\"structure_wave_steps\":" + std::to_string((unsigned long)structureSteps);
+        o += ",\"structure_sound_effective\":";
+        if (hasStructureCreate)
+            o += structureSoundKnown ? std::to_string((unsigned long)structureSoundEffective) : std::string("null");
+        else
+            o += "null";
+        o += ",\"structure_sound_policy\":\"create_beat requires effective nextInsertSound()==0 (selection-dependent; otherwise fail-closed)\"";
+        o += ",\"hidden_fields_in_revision\":true";
+        o += ",\"content_macro_commands\":" + std::to_string((unsigned long long)commandCount);
+        o += ",\"phases\":[{\"name\":\"structure\",\"ops\":" + std::to_string(structureApplied) +
+             ",\"waves\":" + std::to_string((unsigned long long)waves.size()) +
+             ",\"undo_steps_added\":" + std::to_string(structureSteps) +
+             "},{\"name\":\"content\",\"edits\":" + std::to_string(appliedCount) +
+             ",\"undo_steps_added\":" + std::to_string(contentSteps) + "}]";
+        o += ",\"cursor\":{\"captured\":";
+        o += cursorCaptured ? "true" : "false";
+        o += ",\"restored\":";
+        o += cursorRestored ? "true" : "false";
+        o += ",\"matches_before\":";
+        o += cursorMatch ? "true" : "false";
+        o += ",\"raw_matches_before\":";
+        o += cursorMatch ? "true" : "false";
+        o += ",\"effective_sound_before\":";
+        o += effBeforeOk ? std::to_string((unsigned long)cursorBefore.effectiveSound) : std::string("null");
+        o += ",\"effective_sound_after\":";
+        o += effAfterOk ? std::to_string((unsigned long)cursorAfterRestore.effectiveSound) : std::string("null");
+        o += ",\"effective_sound_matches\":";
+        o += effSame ? "true" : "false";
+        o += ",\"selection_restored\":false";
+        o += ",\"defaults_applied\":";
+        o += cursorCaptured ? "true" : "false";
+        o += ",\"before\":";
+        o += cursorStateJson(cursorBefore);
+        o += ",\"after_writes\":";
+        o += cWritesOk ? cursorStateJson(cursorWrites) : std::string("null");
+        o += ",\"after_restore\":";
+        o += cursorCaptured ? cursorStateJson(cursorAfterRestore) : std::string("null");
+        o += "}";
+    } else {
+        o += ",\"cursor_summary\":{\"captured\":";
+        o += cursorCaptured ? "true" : "false";
+        o += ",\"restored\":";
+        o += cursorRestored ? "true" : "false";
+        o += ",\"matches_before\":";
+        o += cursorMatch ? "true" : "false";
+        o += ",\"effective_sound_matches\":";
+        o += effSame ? "true" : "false";
+        o += "}";
+    }
     o += ",\"before_revision\":";
     appendJsonString(o, before->revision);
     o += ",\"new_revision\":";
@@ -9235,7 +9337,6 @@ static std::string doApplyEdits(const ApplyReq &req)
     o += ",\"undo_count_before\":" + std::to_string((unsigned long)undoCountStart);
     o += ",\"undo_count\":" + std::to_string((unsigned long)undoAfter);
     o += ",\"maximum_undo\":" + std::to_string((unsigned long)maximumUndo);
-    unsigned undoRemaining = maximumUndo > undoAfter ? (maximumUndo - undoAfter) : 0;
     o += ",\"undo_remaining\":" + std::to_string((unsigned long)undoRemaining);
     o += ",\"undo_low_warning\":" + std::string(undoRemaining <= 10 ? "true" : "false");
     o += ",\"transaction_state\":\"committed\"";
@@ -9244,100 +9345,131 @@ static std::string doApplyEdits(const ApplyReq &req)
     o += wrUndoAvailable(w) ? "true" : "false";
     o += ",\"redo_available\":";
     o += wrRedoAvailable(w) ? "true" : "false";
-    o += ",\"normalized_side_effects\":{\"filtered_empty_placeholder_beats_before\":";
-    o += std::to_string((unsigned long)before->filteredEmptyPlaceholderBeats);
-    o += ",\"filtered_empty_placeholder_beats_after\":";
-    o += std::to_string((unsigned long)after->filteredEmptyPlaceholderBeats);
-    o += "}";
+    o += ",\"after_snap_mode\":";
+    o += afterUsedPartial ? "\"partial\"" : "\"full\"";
+    if (!compactResp) {
+        o += ",\"normalized_side_effects\":{\"filtered_empty_placeholder_beats_before\":";
+        o += std::to_string((unsigned long)before->filteredEmptyPlaceholderBeats);
+        o += ",\"filtered_empty_placeholder_beats_after\":";
+        o += std::to_string((unsigned long)after->filteredEmptyPlaceholderBeats);
+        o += "}";
+    }
     o += ",\"backup_id\":";
     appendJsonString(o, bk.id);
     o += ",\"backup_level\":";
     appendJsonString(o, bk.level);
     o += ",\"backup_path\":";
     appendJsonString(o, bk.path);
-    o += ",\"backup_detail\":";
-    appendJsonString(o, bk.detail);
-    o += ",\"before_after_diff\":{\"changeCount\":" + std::to_string((unsigned long long)sink.items.size()) +
-         ",\"totalChanges\":" + std::to_string((unsigned long long)sink.total) +
-         ",\"truncated\":" + (sink.truncated ? "true" : "false") + ",\"changes\":[";
-    for (size_t i = 0; i < sink.items.size(); ++i) {
-        if (i) o += ",";
-        o += changeToJson(sink.items[i]);
+    if (!bk.sha256.empty()) {
+        o += ",\"backup_sha256\":";
+        appendJsonString(o, bk.sha256);
     }
-    o += "]},\"readback\":[";
-    bool firstRb = true;
-    for (size_t i = 0; i < plans.size(); ++i) {
-        const BeatSample *ab = findBeatSample(*after, plans[i].track, plans[i].staff, plans[i].bar, plans[i].voice, plans[i].beat);
-        if (!ab) continue;
-        bool dup = false;
-        for (size_t k = 0; k < i; ++k) {
-            if (plans[k].track == plans[i].track && plans[k].staff == plans[i].staff &&
-                plans[k].bar == plans[i].bar && plans[k].voice == plans[i].voice && plans[k].beat == plans[i].beat)
-                dup = true;
+    if (compactResp) {
+        size_t userEditCount = 0;
+        for (size_t i = 0; i < plans.size(); ++i)
+            if (plans[i].kind != 9) userEditCount++;
+        o += ",\"diff_summary\":{\"changeCount\":" + std::to_string((unsigned long long)sink.items.size()) +
+             ",\"totalChanges\":" + std::to_string((unsigned long long)sink.total) +
+             ",\"truncated\":" + (sink.truncated ? "true" : "false") + "}";
+        o += ",\"edit_results_count\":" + std::to_string((unsigned long long)userEditCount);
+    } else {
+        o += ",\"backup_detail\":";
+        appendJsonString(o, bk.detail);
+        o += ",\"before_after_diff\":{\"changeCount\":" + std::to_string((unsigned long long)sink.items.size()) +
+             ",\"totalChanges\":" + std::to_string((unsigned long long)sink.total) +
+             ",\"truncated\":" + (sink.truncated ? "true" : "false") + ",\"changes\":[";
+        for (size_t i = 0; i < sink.items.size(); ++i) {
+            if (i) o += ",";
+            o += changeToJson(sink.items[i]);
         }
-        if (dup) continue;
-        if (!firstRb) o += ",";
-        firstRb = false;
-        o += beatReadbackJson(*after, *ab);
-    }
-    o += "],\"edit_results\":[";
-    for (size_t i = 0; i < plans.size(); ++i) {
-        const EditPlan &p = plans[i];
-        if (p.kind == 9)
-            continue; // internal dynamic guard, not a user edit
-        if (i) o += ",";
-        o += "{\"index\":" + std::to_string(p.editIndex);
-        o += ",\"op\":";
-        appendJsonString(o, p.op);
-        o += ",\"location\":{\"track\":" + std::to_string(p.track) + ",\"staff\":" + std::to_string(p.staff) +
-             ",\"bar\":" + std::to_string(p.bar) + ",\"voice\":" + std::to_string(p.voice) +
-             ",\"beat\":" + std::to_string(p.beat) + ",\"note\":" + std::to_string(p.note) + "}";
-        o += ",\"string\":" + std::to_string(p.newString);
-        o += ",\"fret\":" + std::to_string(p.newFret);
-        if (p.kind == 4) o += ",\"rhythmValue\":" + std::to_string(p.newRhythmValue);
-        if (p.kind == 5) o += ",\"dots\":" + std::to_string(p.newDots);
-        if (p.kind == 7 || p.kind == 8) o += ",\"midi\":" + std::to_string(p.newMidi);
-        if (p.kind == 7) {
-            o += ",\"articulation\":" + std::to_string(p.artIndex);
-            o += ",\"element\":" + std::to_string((unsigned long)p.artElement);
-            o += ",\"resultingMidi\":" + std::to_string(p.artEndMidi);
-        }
-        if (p.kind == 8) o += ",\"accidental\":" + std::to_string(p.accidental);
-        if (p.kind >= 10 && p.kind <= 15) {
-            o += ",\"technique\":true";
-            o += ",\"enabled\":";
-            o += p.tech.enabled ? "true" : "false";
-            if (p.kind == 10) {
-                o += ",\"mode\":";
-                appendJsonString(o, p.tech.hasMode ? p.tech.mode : std::string("bend"));
-                o += ",\"semitones\":" + std::to_string(p.tech.hasSemitones ? p.tech.semitones : 1.0);
-                o += ",\"points\":" + std::to_string((unsigned long long)p.tech.points.size());
-            } else if (p.kind == 11) {
-                o += ",\"types\":[";
-                for (size_t z = 0; z < p.tech.types.size(); ++z) {
-                    if (z) o += ",";
-                    appendJsonString(o, p.tech.types[z]);
-                }
-                o += "]";
-            } else if (p.kind == 12) {
-                o += ",\"preview\":";
-                o += p.tech.preview ? "true" : "false";
-            } else if (p.kind == 15) {
-                o += ",\"tied\":";
-                o += p.tech.tied ? "true" : "false";
-                o += ",\"scope\":";
-                appendJsonString(o, p.tech.scope.empty() ? std::string("note") : p.tech.scope);
+        o += "]},\"readback\":[";
+        bool firstRb = true;
+        for (size_t i = 0; i < plans.size(); ++i) {
+            const BeatSample *ab = findBeatSample(*after, plans[i].track, plans[i].staff, plans[i].bar, plans[i].voice, plans[i].beat);
+            if (!ab) continue;
+            bool dup = false;
+            for (size_t k = 0; k < i; ++k) {
+                if (plans[k].track == plans[i].track && plans[k].staff == plans[i].staff &&
+                    plans[k].bar == plans[i].bar && plans[k].voice == plans[i].voice && plans[k].beat == plans[i].beat)
+                    dup = true;
             }
+            if (dup) continue;
+            if (!firstRb) o += ",";
+            firstRb = false;
+            o += beatReadbackJson(*after, *ab);
         }
-        if (p.origMidi >= 0) {
-            o += ",\"before\":{\"midi\":" + std::to_string(p.origMidi) + ",\"string\":" +
-                 std::to_string(p.origString) + ",\"fret\":" + std::to_string(p.origFret) + "}";
+        o += "],\"edit_results\":[";
+        bool firstEr = true;
+        for (size_t i = 0; i < plans.size(); ++i) {
+            const EditPlan &p = plans[i];
+            if (p.kind == 9)
+                continue; // internal dynamic guard, not a user edit
+            if (!firstEr) o += ",";
+            firstEr = false;
+            o += "{\"index\":" + std::to_string(p.editIndex);
+            o += ",\"op\":";
+            appendJsonString(o, p.op);
+            o += ",\"location\":{\"track\":" + std::to_string(p.track) + ",\"staff\":" + std::to_string(p.staff) +
+                 ",\"bar\":" + std::to_string(p.bar) + ",\"voice\":" + std::to_string(p.voice) +
+                 ",\"beat\":" + std::to_string(p.beat) + ",\"note\":" + std::to_string(p.note) + "}";
+            o += ",\"string\":" + std::to_string(p.newString);
+            o += ",\"fret\":" + std::to_string(p.newFret);
+            if (p.kind == 4) o += ",\"rhythmValue\":" + std::to_string(p.newRhythmValue);
+            if (p.kind == 5) o += ",\"dots\":" + std::to_string(p.newDots);
+            if (p.kind == 7 || p.kind == 8) o += ",\"midi\":" + std::to_string(p.newMidi);
+            if (p.kind == 7) {
+                o += ",\"articulation\":" + std::to_string(p.artIndex);
+                o += ",\"element\":" + std::to_string((unsigned long)p.artElement);
+                o += ",\"resultingMidi\":" + std::to_string(p.artEndMidi);
+            }
+            if (p.kind == 8) o += ",\"accidental\":" + std::to_string(p.accidental);
+            if (p.kind >= 10 && p.kind <= 15) {
+                o += ",\"technique\":true";
+                o += ",\"enabled\":";
+                o += p.tech.enabled ? "true" : "false";
+                if (p.kind == 10) {
+                    o += ",\"mode\":";
+                    appendJsonString(o, p.tech.hasMode ? p.tech.mode : std::string("bend"));
+                    o += ",\"semitones\":" + std::to_string(p.tech.hasSemitones ? p.tech.semitones : 1.0);
+                    o += ",\"points\":" + std::to_string((unsigned long long)p.tech.points.size());
+                } else if (p.kind == 11) {
+                    o += ",\"types\":[";
+                    for (size_t z = 0; z < p.tech.types.size(); ++z) {
+                        if (z) o += ",";
+                        appendJsonString(o, p.tech.types[z]);
+                    }
+                    o += "]";
+                } else if (p.kind == 12) {
+                    o += ",\"preview\":";
+                    o += p.tech.preview ? "true" : "false";
+                } else if (p.kind == 15) {
+                    o += ",\"tied\":";
+                    o += p.tech.tied ? "true" : "false";
+                    o += ",\"scope\":";
+                    appendJsonString(o, p.tech.scope.empty() ? std::string("note") : p.tech.scope);
+                }
+            }
+            if (p.origMidi >= 0) {
+                o += ",\"before\":{\"midi\":" + std::to_string(p.origMidi) + ",\"string\":" +
+                     std::to_string(p.origString) + ",\"fret\":" + std::to_string(p.origFret) + "}";
+            }
+            o += ",\"result\":";
+            appendJsonString(o, p.result);
+            o += "}";
         }
-        o += ",\"result\":";
-        appendJsonString(o, p.result);
-        o += "}";
+        o += "]";
     }
-    o += "],\"warnings\":[";
+    {
+        double msSerialize = qpcMs(tSer0, qpcNow());
+        double msTotal = qpcMs(tTotal0, qpcNow());
+        char tbuf[256];
+        sprintf_s(tbuf, sizeof(tbuf),
+                  ",\"timing_ms\":{\"before_snap\":%.1f,\"backup\":%.1f,\"execute\":%.1f,"
+                  "\"after_snap\":%.1f,\"verify\":%.1f,\"serialize\":%.1f,\"total\":%.1f}",
+                  msBeforeSnap, msBackup, msExecute, msAfterSnap, msVerify, msSerialize, msTotal);
+        o += tbuf;
+    }
+    o += ",\"warnings\":[";
     bool firstW = true;
     auto addWarn = [&](const std::string &wmsg) {
         if (!firstW) o += ",";

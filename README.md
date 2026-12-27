@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/MCP_Server-v0.24.1-38BDF8?style=flat-square" alt="MCP Server v0.24.1" />
-  <img src="https://img.shields.io/badge/Handler_DLL-m25--0.19.1-F59E0B?style=flat-square" alt="DLL m25-0.19.1" />
+  <img src="https://img.shields.io/badge/MCP_Server-v0.24.2-38BDF8?style=flat-square" alt="MCP Server v0.24.2" />
+  <img src="https://img.shields.io/badge/Handler_DLL-m25--0.19.2-F59E0B?style=flat-square" alt="DLL m25-0.19.2" />
   <img src="https://img.shields.io/badge/Guitar_Pro-8.1.5.31_(x64)-10B981?style=flat-square" alt="Guitar Pro 8.1.5.31 x64" />
   <img src="https://img.shields.io/badge/Protocol-MCP_Streamable_HTTP-6366F1?style=flat-square" alt="MCP Streamable HTTP" />
   <img src="https://img.shields.io/badge/Tools-38-0EA5E9?style=flat-square" alt="38 MCP Tools" />
@@ -71,13 +71,13 @@
 - **操作系统**：Windows 10 / 11（x64）
 - **Guitar Pro**：正版 Guitar Pro **`8.1.5.31`**（x64）。本仓库不包含 `GuitarPro.exe` 或其他宿主文件；开始前请先保存并关闭已运行的 Guitar Pro 8（`gp8_open` 遇到已有实例会拒绝启动，不会结束你的窗口）。
 - **Python**：Python 3.10+（仅需标准库，无第三方依赖）
-- **原生处理器 DLL**：从本仓库的 **`v0.24.1` GitHub Release** 下载预编译的 `Gp8HandM25.dll`（`m25-0.19.1`），放到仓库根目录；或按下文自行编译。该 DLL 动态链接 Qt 5.15（`Qt5Core` / `Qt5Gui` / `Qt5Widgets`），本仓库**不含** Guitar Pro 宿主、Qt 源码或 Qt 二进制。
+- **原生处理器 DLL**：从本仓库的 **`v0.24.2` GitHub Release** 下载预编译的 `Gp8HandM25.dll`（`m25-0.19.2`），放到仓库根目录；或按下文自行编译。该 DLL 动态链接 Qt 5.15（`Qt5Core` / `Qt5Gui` / `Qt5Widgets`），本仓库**不含** Guitar Pro 宿主、Qt 源码或 Qt 二进制。
 - **编译环境（可选，仅自行编译 DLL 时需要）**：Visual Studio 2022（MSVC x64 工具链）及 Qt 5.15.3 的 QtCore / QtGui / QtWidgets 头文件与导入库（LGPLv3/GPLv3）。`build.bat` 优先通过 `GP8_VCVARS`（未设置时尝试 `vswhere.exe` 自动定位 `vcvars64.bat`）与 `GP8_QTBASE`（指向 Qt 5.15.3 `qtbase` 源码目录）定位构建依赖，并要求仓库根目录的 `work\` 下存在 `Qt5Core.lib`、`Qt5Gui.lib`、`Qt5Widgets.lib`（`work/` 不在仓库内）。
 - **GuitarPro.exe 定位**：默认在固定盘符的标准安装目录 `Program Files\Arobas Music\Guitar Pro 8\GuitarPro.exe`（或 `Program Files\Guitar Pro 8\GuitarPro.exe`）查找；非标准安装目录请设置环境变量 `GP8_EXE` 为 `GuitarPro.exe` 的完整绝对路径。
 
 ### 1. 放置原生处理器 DLL（或自行编译）
 
-- **使用 Release 中的 DLL**：把 `v0.24.1` Release 的 `Gp8HandM25.dll` 放到仓库根目录（默认加载路径为 `<仓库根目录>\Gp8HandM25.dll`），无需编译，直接跳到第 2 步。
+- **使用 Release 中的 DLL**：把 `v0.24.2` Release 的 `Gp8HandM25.dll` 放到仓库根目录（默认加载路径为 `<仓库根目录>\Gp8HandM25.dll`），无需编译，直接跳到第 2 步。
 - **自行编译**：先准备上节所列的 VS2022、Qt 5.15.3 头文件及 `work\Qt5Core.lib` / `work\Qt5Gui.lib` / `work\Qt5Widgets.lib`，确认 `build.bat` 的 `VCVARS`、`QTBASE` 与真机一致，然后在仓库根目录运行：
 
 ```powershell
@@ -88,12 +88,23 @@ cmd /c build.bat
 ### 2. 启动 MCP 服务端
 
 ```powershell
-# 方式一：直接前台启动（默认监听 http://127.0.0.1:53125/mcp）
+# 方式一：默认全量模式（38 工具完整 Schema，100% 向后兼容）
 python mcp\gp8_mcp_server.py --port 53125
 
-# 方式二：使用 PowerShell 后台脚本启动（可通过 GP8_PYTHON 指定解释器）
-powershell -ExecutionPolicy Bypass -File mcp\start-mcp-server.ps1 -Port 53125
+# 方式二：推荐低 Token 模式（工具菜单由 61.5 KB 降至 12.9 KB，仍兼容直调全部 38 工具）
+python mcp\gp8_mcp_server.py --port 53125 --compact-schema --toolset core
+
+# 方式三：使用 PowerShell 后台脚本启动（可通过 GP8_PYTHON 指定解释器）
+powershell -ExecutionPolicy Bypass -File mcp\start-mcp-server.ps1 -Port 53125 -CompactSchema -Toolset core
 ```
+
+> **Token 瘦身可选参数（100% 向后兼容，默认保持完整输出）**：
+> - **服务端启动开关**：`--compact-schema`（`GP8_MCP_COMPACT_SCHEMA=1`）折叠冗长字段说明并保留 `gp8_apply_edits` 全部 61+8 操作名枚举；`--toolset core`（`GP8_MCP_TOOLSET=core`）在 `tools/list` 仅展示 20 个高频核心工具（外部脚本直调其余 18 个工具仍照常放行）。
+> - **读写接口省流参数**：
+>   - `gp8_get_score_summary(compact=true)`：按变化点输出 `masterBarChanges` 并精简音轨字段（~90–130 KB → ~1.5–3 KB）；
+>   - `gp8_read_bars(..., fields=["rhythm","notes","techniques"], omit_defaults=true)`：按模块投影并剔除空声部与默认零/假值（约缩减 75%–89%）；
+>   - `gp8_apply_edits(..., response_mode="compact")`：C++ 侧原生跳过拼装大块 diff/readback/edit_results（约缩减 95%+，配合局部增量快照提速且保持 `rev3` 哈希一致），**失败时自动返回完整报错**；
+>   - `gp8_list_capabilities(compact=true)` / `gp8_describe_capability(id=..., compact=true)` / `gp8_list_effects(compact=true)` / `gp8_describe_effect(..., compact=true)`：精简目录与参数查询（消除双倍嵌套副本，约缩减 65%–90%）。
 
 ### 3. 在你的 MCP 客户端中配置
 
@@ -122,6 +133,12 @@ powershell -ExecutionPolicy Bypass -File mcp\start-mcp-server.ps1 -Port 53125
 5. 无弹窗导出 WAV：`gp8_export_wav(document_id="<documentId>", output_path="C:\\Music\\out.wav")`（支持可选 `bar_from`/`bar_to` 区间与 `track` 单轨隔离导出）——`output_path` 须以 `.wav` 结尾，默认 `ensure_parent=true` 自动创建缺失父目录；目标已存在时默认拒绝覆盖，需传 `overwrite=true`。
 6. 确认无误后调用 `gp8_save(document_id="<documentId>")`：它只保存当前工作副本（`workingCopyPath` / `savePath`，位于 `%TEMP%\gp8-m25-...`），不会覆盖原稿 `sourcePath`；如需更新原稿，请手动把 `savePath` 复制回原位置。文档无未保存改动时默认返回 `save_not_dirty`，可显式传 `force=true`。
 
+### 5. 官方配套扒谱 / 审谱 Skill（低 Token 闭环工作流）
+
+仓库内置开箱即用的配套 Skill（[中文 SKILL.md](skills/gp8-transcription/SKILL.md) | [English SKILL.en.md](skills/gp8-transcription/SKILL.en.md)），覆盖整套低 Token 扒谱与校对流水线：
+- **纯标准库脚本**：[build_audit_slice.py](skills/gp8-transcription/scripts/build_audit_slice.py)（XML 紧凑切片）、[patch_compiler.py](skills/gp8-transcription/scripts/patch_compiler.py)（原生支持 `gp8-compact-patches-1.0` 无损紧凑补丁，缩减 60%–83% 输出 Token）、[gp8_batch_runner.py](skills/gp8-transcription/scripts/gp8_batch_runner.py)（整计划预检、持久化日志、首错即停、动态 Undo 检查点与原稿 SHA256 守卫，默认 `compact` 模式且兼容旧版服务端自动降级）；
+- **可选声学探针**：[mir_probe.py](skills/gp8-transcription/scripts/mir_probe.py)（`compare-batch` 有界 CQT 缓存提速 ~6×、`probe-batch` 单进程模型复用提速 3×–5×，默认紧凑 JSON 输出，自动检出漏音/多音/截断，依赖见 [requirements-mir.txt](skills/gp8-transcription/requirements-mir.txt)）。
+
 ---
 
 ## 验证与测试
@@ -130,10 +147,8 @@ powershell -ExecutionPolicy Bypass -File mcp\start-mcp-server.ps1 -Port 53125
 
 ```powershell
 python catalog\check_catalog.py
-python catalog\test_catalog.py
-python catalog\test_effects_catalog.py
-python tests\unit\test_step1_fixes.py
-python tests\unit\test_step2_split.py
+python -m unittest discover -s catalog -p "test_*.py" -q
+python -m unittest discover -s tests\unit -p "test_*.py" -q
 ```
 
 真机回归测试（需先确保无运行中的 `GuitarPro.exe`，并通过 `GP8_SAMPLE_PATH` 指定只读测试 `.gp` 样例）：
@@ -152,9 +167,10 @@ python tests\regression-track-c\test_track_c_live.py --url http://127.0.0.1:5312
 ```text
 ├── src/                      # C++17 进程内处理器（Gp8HandM25.cpp + slices/*.{h,inl}）
 ├── mcp/                      # Python MCP Streamable HTTP 服务端（transport / lifecycle / schemas / handlers + 启停脚本）
+├── skills/gp8-transcription/ # 官方配套中英文扒谱/审谱 Skill 与脚本链（切片、紧凑补丁编译、批处理执行器、声学探针）
 ├── catalog/                  # SSOT 能力注册表（69 capabilities）与 AMOverloud 效果器只读目录（71 effects）
 ├── tests/
-│   ├── unit/                 # 离线单元测试（test_step1_fixes.py, test_step2_split.py, test_cpp_diff.cpp）
+│   ├── unit/                 # 离线单元测试（含 Token 瘦身、批处理执行器、脱敏守卫、C++ diff 等）
 │   ├── regression-track-a/   # Track A 真机回归套件
 │   ├── regression-track-b/   # Track B 真机回归套件
 │   └── regression-track-c/   # Track C 真机回归套件

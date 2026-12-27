@@ -28,7 +28,7 @@ from gp8_tool_schemas import (
     _DOC_STRUCT_OPS, _RHYTHM_NAMES, _NOTE_REQUIRED_OPS, _TECH_EXTRA_ALLOWED, _FX_TOKENS,
     _FX_NOTE_OPS, _BEND_MODES, _SLIDE_TYPES, _W1_BAR_OPS, _W1_OPS, _TEMPO_UNIT_NAMES,
     _CHORD_TYPE_NAMES, _CHORD_TYPE_ALIASES, _DIRECTION_MARK_NAMES, _TRIPLET_FEEL_NAMES,
-    _ACCENT_FLAG_NAMES, _ANTI_ACCENT_NAMES,
+    _ACCENT_FLAG_NAMES, _ANTI_ACCENT_NAMES, READ_BARS_FIELD_GROUPS,
 )
 
 
@@ -1130,8 +1130,15 @@ def _build_apply_edits_args(out: dict):
     edits_spec = ";".join(edit_tokens) if edit_tokens else "-"
     cmd = "apply_edits %s %s %s %s %s %s %s %s %s" % (
         doc, rev, rid, undo_policy, tracks_spec, bar_spec, staffs_spec, voices_spec, edits_spec)
+    opts = []
+    if out.get("response_mode") == "compact":
+        opts.append("response_mode=compact")
     if struct_tokens:
         cmd += " " + ";".join(struct_tokens)
+    elif opts:
+        cmd += " -"
+    if opts:
+        cmd += " " + ",".join(opts)
     return cmd, legacy_used
 
 
@@ -1207,6 +1214,8 @@ def _validate_arguments(tool: str, args) -> dict:
         if doc is not None:
             if not isinstance(doc, str) or not _no_whitespace(doc):
                 raise RpcError(-32602, "Invalid params: document_id must be a non-empty string without whitespace")
+        if "compact" in out and out["compact"] is not None:
+            out["compact"] = _require_strict_bool("compact", out["compact"])
 
     if tool == "gp8_read_bars":
         tids = out.get("track_ids")
@@ -1238,6 +1247,21 @@ def _validate_arguments(tool: str, args) -> dict:
         if doc is not None:
             if not isinstance(doc, str) or not _no_whitespace(doc):
                 raise RpcError(-32602, "Invalid params: document_id must be a non-empty string without whitespace")
+        if "omit_defaults" in out and out["omit_defaults"] is not None:
+            out["omit_defaults"] = _require_strict_bool("omit_defaults", out["omit_defaults"])
+        if "fields" in out and out["fields"] is not None:
+            flds = out["fields"]
+            if not isinstance(flds, list) or not flds:
+                raise RpcError(-32602, "Invalid params: fields must be a non-empty array of section names")
+            valid_groups = set(READ_BARS_FIELD_GROUPS)
+            dedup = []
+            for item in flds:
+                if not isinstance(item, str) or item not in valid_groups:
+                    raise RpcError(-32602, "Invalid params: unknown gp8_read_bars field %r (allowed: %s)"
+                                   % (item, ", ".join(READ_BARS_FIELD_GROUPS)))
+                if item not in dedup:
+                    dedup.append(item)
+            out["fields"] = dedup
 
     if tool == "gp8_get_changes":
         for key in ("document_id", "since_revision"):
@@ -1401,6 +1425,10 @@ def _validate_arguments(tool: str, args) -> dict:
 
     # >>> GP8_CATALOG_V1 >>>
     if tool == "gp8_apply_edits":
+        if "response_mode" in out and out["response_mode"] is not None:
+            rm = out["response_mode"]
+            if not isinstance(rm, str) or rm not in ("full", "compact"):
+                raise RpcError(-32602, "Invalid params: response_mode must be 'full' or 'compact'")
         # Normalize set_tuplet_group {num,den} ratio dict or integer level before SSOT catalog validation
         if isinstance(out.get("edits"), list):
             norm_edits = []
@@ -1423,6 +1451,339 @@ def _validate_arguments(tool: str, args) -> dict:
     # <<< GP8_CATALOG_V1 <<<
         out["_pipe_command"] = cmd
         out["_legacy_string_used"] = legacy_used
+    return out
+
+
+_APPLY_COMPACT_KEEP = (
+    "ok", "cmd", "tool", "pid", "documentId", "document_id",
+    "requestId", "request_id", "undoPolicy", "undo_policy",
+    "idempotent_replay", "replay",
+    "before_revision", "new_revision", "newRevision", "revision_changed",
+    "transaction_state",
+    "applied_count", "noop_count", "structure_applied", "structure_ops_total",
+    "structure_waves", "total_applied",
+    "undo_steps_added", "undo_steps_planned", "undo_steps_expected",
+    "undo_count_before", "undo_count", "maximum_undo",
+    "undo_remaining", "undo_low_warning",
+    "redo_count", "undo_available", "redo_available",
+    "backup_id", "backup_level", "backup_path", "backup_sha256",
+    "after_snap_mode", "timing_ms", "diff_summary", "edit_results_count", "cursor_summary",
+    "warnings",
+)
+
+_READ_BAR_META_KEYS = frozenset({
+    "tripletFeel", "tripletFeelRaw", "tripletFeelPresent",
+    "repeatStart", "repeatEnd", "repeatCount",
+    "alternateEndingMask", "alternateEndings", "directions",
+    "tempo", "tempoChangesInBar", "timeSignature", "keySignature",
+    "section", "hasAnacrusis", "hasFreeTime", "flagsOk",
+})
+_READ_BEAT_RHYTHM_KEYS = frozenset({
+    "placeholder", "rest", "rhythm", "rhythmRaw", "dots",
+    "tuplet", "secondaryTuplet", "duration",
+})
+_READ_BEAT_META_KEYS = frozenset({"freeText", "dynamicRaw", "ottaviaRaw", "soundIndex"})
+_READ_BEAT_CHORD_KEYS = frozenset({"chordId", "chord"})
+_READ_BEAT_EFFECT_KEYS = frozenset({
+    "legatoOrigin", "legatoDestination", "dead", "deadSlapped",
+    "pickStroke", "pickStroked", "golpe", "hasGolpe", "fadding", "hasFadding",
+    "wah", "hasWah", "slashed", "hasTimer", "timer", "slapped", "popped",
+    "wideVibrato", "hasWideVibrato", "hasCompleteLegato", "arpeggio", "hasArpeggio",
+    "brush", "isBrushed", "rasgueado", "hasRasgueado", "graceType", "isGraced",
+    "graceBeatCount", "hasTremolo", "tremoloNum", "tremoloDen",
+    "hasWhammyBar", "whammyBarType", "whammyBarExtend", "whammyValues",
+})
+_READ_NOTE_CORE_KEYS = frozenset({
+    "index", "midi", "string", "stringIndex", "stringNumber", "fret",
+    "tieOrigin", "tieDestination", "velocity", "relativeVelocity",
+    "accidental", "instrumentArticulation", "elementIndex",
+    "palmMuted", "dead", "accentFlags", "antiAccent",
+})
+_READ_NOTE_TECH_KEYS = frozenset({
+    "tieOrigin", "tieDestination", "palmMuted", "dead", "accentFlags", "antiAccent",
+    "bended", "bendType", "bendTypeName",
+    "bendOriginValue", "bendMiddleValue", "bendDestinationValue",
+    "bendOriginOffset", "bendMiddleOffset1", "bendMiddleOffset2", "bendDestinationOffset",
+    "bendValid", "slideFlags", "shiftSlide", "legatoSlide",
+    "slideOutDownwards", "slideOutUpwards", "slideInFromBelow", "slideInFromAbove",
+    "shiftSlideDestination", "legatoSlideDestination", "slided", "slideValid",
+    "hopoOrigin", "hopoDestination", "hasCompleteHopo", "hasIncompleteHopo",
+    "letRing", "tapped", "leftHandTapped",
+    "ornament", "hasOrnament", "ornamentValid",
+    "vibrato", "hasVibrato", "vibratoValid",
+    "pickScrapeDown", "pickScrapeUp",
+    "isHarmonic", "harmonicType", "harmonicFret",
+    "isTrilled", "isTrillValid", "trillFret", "trillMidi",
+})
+_READ_NOTE_ALWAYS_KEEP = frozenset({"index", "midi", "stringIndex", "fret"})
+
+
+def _is_default_val(v) -> bool:
+    if v is None or v is False:
+        return True
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0:
+        return True
+    if isinstance(v, str) and v in ("", "None"):
+        return True
+    if isinstance(v, (list, dict)) and len(v) == 0:
+        return True
+    return False
+
+
+def _compact_apply_edits_payload(payload: dict) -> dict:
+    """Trim verbose diff/readback/edit_results on successful gp8_apply_edits calls.
+
+    Never trims failed responses (ok != True) so diagnostics remain intact.
+    """
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return payload
+    out = {k: payload[k] for k in _APPLY_COMPACT_KEEP if k in payload}
+    out["response_mode"] = "compact"
+    diff = payload.get("before_after_diff")
+    if isinstance(diff, dict):
+        summary = {k: diff[k] for k in ("changeCount", "totalChanges", "truncated") if k in diff}
+        if summary:
+            out["diff_summary"] = summary
+    er = payload.get("edit_results")
+    if isinstance(er, list):
+        out["edit_results_count"] = len(er)
+    cur = payload.get("cursor")
+    if isinstance(cur, dict):
+        cs = {k: cur[k] for k in ("captured", "restored", "matches_before", "effective_sound_matches") if k in cur}
+        if cs:
+            out["cursor_summary"] = cs
+    return out
+
+
+def _compact_master_bar_entry(mb: dict) -> dict:
+    entry = {"bar": mb.get("bar")}
+    ts = mb.get("timeSignature")
+    if isinstance(ts, dict):
+        entry["timeSignature"] = ts.get("text") or ("%s/%s" % (ts.get("numerator"), ts.get("denominator")))
+    ks = mb.get("keySignature")
+    if isinstance(ks, dict):
+        entry["keySignature"] = {
+            k: ks[k] for k in ("text", "accidentalCount", "isMajor") if k in ks
+        }
+    if mb.get("tripletFeelPresent") and mb.get("tripletFeel") not in (None, "", "None"):
+        entry["tripletFeel"] = mb.get("tripletFeel")
+    for bk in ("repeatStart", "repeatEnd", "hasAnacrusis", "hasFreeTime"):
+        if mb.get(bk):
+            entry[bk] = True
+    if mb.get("repeatCount"):
+        entry["repeatCount"] = mb["repeatCount"]
+    if mb.get("alternateEndings"):
+        entry["alternateEndings"] = mb["alternateEndings"]
+    if mb.get("directions"):
+        entry["directions"] = mb["directions"]
+    sec = mb.get("section")
+    if isinstance(sec, dict) and sec.get("present"):
+        entry["section"] = {k: sec[k] for k in ("letter", "text") if sec.get(k)}
+    if mb.get("tempoChangesInBar"):
+        entry["tempoChangesInBar"] = mb["tempoChangesInBar"]
+    return entry
+
+
+def _compact_score_summary_payload(payload: dict) -> dict:
+    """Trim gp8_get_score_summary from ~90-130 KB down to ~1.5-3 KB."""
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return payload
+    out = {}
+    for k in ("ok", "cmd", "tool", "pid", "documentId", "revision", "title", "path",
+              "globalBarCount", "staves", "counts", "tempoOk", "tempoAutomations", "sections"):
+        if k in payload:
+            out[k] = payload[k]
+    out["compact"] = True
+
+    bdm = payload.get("barDurationMismatch")
+    if isinstance(bdm, dict):
+        cnt = bdm.get("count", 0)
+        issues = bdm.get("issues") or []
+        bdm_out = {"count": cnt}
+        if cnt and issues:
+            bdm_out["issues"] = issues[:20]
+            if len(issues) > 20:
+                bdm_out["issues_truncated"] = True
+        out["barDurationMismatch"] = bdm_out
+
+    mbs = payload.get("masterBars")
+    if isinstance(mbs, list):
+        out["masterBarCount"] = len(mbs)
+        changes = []
+        prev_sig = None
+        for idx, mb in enumerate(mbs):
+            if not isinstance(mb, dict):
+                continue
+            ts = mb.get("timeSignature") or {}
+            ks = mb.get("keySignature") or {}
+            sig = (
+                ts.get("numerator"), ts.get("denominator"),
+                ks.get("accidentalCount"), ks.get("isMajor"),
+                mb.get("tripletFeel") if mb.get("tripletFeelPresent") else None,
+            )
+            has_event = bool(
+                mb.get("repeatStart") or mb.get("repeatEnd") or mb.get("repeatCount")
+                or mb.get("alternateEndings") or mb.get("directions")
+                or mb.get("hasAnacrusis") or mb.get("hasFreeTime")
+                or (isinstance(mb.get("section"), dict) and mb["section"].get("present"))
+                or mb.get("tempoChangesInBar")
+            )
+            if idx == 0 or sig != prev_sig or has_event:
+                changes.append(_compact_master_bar_entry(mb))
+                prev_sig = sig
+        out["masterBarChanges"] = changes
+
+    tracks = payload.get("tracks")
+    if isinstance(tracks, list):
+        _DROP_TRACK_KEYS = {"rawName", "color", "icon", "midi", "channelStripOk", "channelStrip", "lyrics", "tunings", "tuning"}
+        slim_tracks = []
+        for t in tracks:
+            if not isinstance(t, dict):
+                continue
+            # Denylist bulky metadata so future v0.25+ scalar fields (capo, clef, etc.) pass through automatically.
+            st = {k: v for k, v in t.items() if k not in _DROP_TRACK_KEYS}
+            if t.get("tuning") is not None:
+                st["tuning"] = t["tuning"]
+            if (t.get("staffCount") or 1) > 1 and isinstance(t.get("tunings"), list):
+                st["tunings"] = t["tunings"]
+            ly = t.get("lyrics")
+            if isinstance(ly, dict):
+                lines = ly.get("lines") if isinstance(ly.get("lines"), list) else []
+                non_empty = sum(1 for ln in lines if isinstance(ln, dict) and ln.get("text"))
+                if non_empty:
+                    st["lyricsLineCount"] = non_empty
+            slim_tracks.append(st)
+        out["tracks"] = slim_tracks
+    return out
+
+
+def _shape_read_bars_payload(payload: dict, fields: list[str] | None, omit_defaults: bool) -> dict:
+    """Project gp8_read_bars sections and/or strip default fields."""
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return payload
+    if not fields and not omit_defaults:
+        return payload
+    groups = set(fields) if fields else set(READ_BARS_FIELD_GROUPS)
+    need_voices = bool(groups & {"rhythm", "notes", "techniques", "chords", "effects"})
+
+    out = {}
+    top_always = ("ok", "cmd", "tool", "pid", "documentId", "revision",
+                  "trackIds", "barFrom", "barTo", "globalBarCount")
+    for k in top_always:
+        if k in payload:
+            out[k] = payload[k]
+    if not omit_defaults:
+        for k in ("dll", "dllVersion", "stringIndexBase", "normalized_side_effects",
+                  "tempoOk", "tempoDetail", "unsupportedFields", "conventions"):
+            if k in payload:
+                out[k] = payload[k]
+    if "meta" in groups:
+        for k in ("tempoAutomations", "sections"):
+            if k in payload and (not omit_defaults or payload[k]):
+                out[k] = payload[k]
+    if fields:
+        out["fields"] = list(fields)
+    if omit_defaults:
+        out["omit_defaults"] = True
+
+    bars_in = payload.get("bars")
+    if not isinstance(bars_in, list):
+        return out
+
+    bars_out = []
+    for bar in bars_in:
+        if not isinstance(bar, dict):
+            continue
+        b_out = {k: bar[k] for k in ("track", "staff", "bar", "exists") if k in bar}
+        if "empty" in bar and (not omit_defaults or bar["empty"]):
+            b_out["empty"] = bar["empty"]
+
+        if "meta" in groups:
+            for k in _READ_BAR_META_KEYS:
+                if k not in bar:
+                    continue
+                v = bar[k]
+                if omit_defaults:
+                    if k in ("tripletFeelRaw", "tripletFeelPresent", "flagsOk"):
+                        continue
+                    if k == "tripletFeel" and (not bar.get("tripletFeelPresent") or v in (None, "", "None")):
+                        continue
+                    if k == "section" and isinstance(v, dict) and not v.get("present"):
+                        continue
+                    if _is_default_val(v):
+                        continue
+                b_out[k] = v
+
+        if "duration_check" in groups and "barDurationMismatch" in bar:
+            bdm = bar["barDurationMismatch"]
+            if not omit_defaults or (isinstance(bdm, dict) and bdm.get("mismatch")):
+                b_out["barDurationMismatch"] = bdm
+
+        if need_voices and isinstance(bar.get("voices"), list):
+            v_out_list = []
+            for voice in bar["voices"]:
+                if not isinstance(voice, dict):
+                    continue
+                beats_in = voice.get("beats") or []
+                if omit_defaults and not voice.get("present") and not beats_in:
+                    continue
+                beats_out = []
+                for beat in beats_in:
+                    if not isinstance(beat, dict):
+                        continue
+                    bt_out = {"beat": beat.get("beat")}
+                    allowed_bt = set()
+                    if "rhythm" in groups:
+                        allowed_bt |= _READ_BEAT_RHYTHM_KEYS
+                    if "meta" in groups:
+                        allowed_bt |= _READ_BEAT_META_KEYS
+                    if "chords" in groups:
+                        allowed_bt |= _READ_BEAT_CHORD_KEYS
+                    if "effects" in groups:
+                        allowed_bt |= _READ_BEAT_EFFECT_KEYS
+                    for k, v in beat.items():
+                        if k in ("beat", "notes"):
+                            continue
+                        if k not in allowed_bt:
+                            continue
+                        if omit_defaults:
+                            if k == "chord" and isinstance(v, dict) and not v.get("present", True):
+                                continue
+                            if _is_default_val(v):
+                                continue
+                        bt_out[k] = v
+                    if ("notes" in groups or "techniques" in groups) and isinstance(beat.get("notes"), list):
+                        notes_out = []
+                        allowed_nt = set(_READ_NOTE_ALWAYS_KEEP) | {"stringNumber"}
+                        if "notes" in groups:
+                            allowed_nt |= _READ_NOTE_CORE_KEYS
+                        if "techniques" in groups:
+                            allowed_nt |= _READ_NOTE_TECH_KEYS
+                        for note in beat["notes"]:
+                            if not isinstance(note, dict):
+                                continue
+                            nt_out = {}
+                            for k, v in note.items():
+                                if k not in allowed_nt:
+                                    continue
+                                if omit_defaults:
+                                    if k == "string":
+                                        continue
+                                    if k not in _READ_NOTE_ALWAYS_KEEP and _is_default_val(v):
+                                        continue
+                                nt_out[k] = v
+                            notes_out.append(nt_out)
+                        if not omit_defaults or notes_out:
+                            bt_out["notes"] = notes_out
+                    beats_out.append(bt_out)
+                v_entry = {"voice": voice.get("voice"), "beats": beats_out}
+                if not omit_defaults:
+                    v_entry["present"] = voice.get("present")
+                v_out_list.append(v_entry)
+            b_out["voices"] = v_out_list
+        bars_out.append(b_out)
+
+    out["bars"] = bars_out
     return out
 
 
@@ -1522,6 +1883,12 @@ def handle_score_tool(name: str, raw_args) -> dict:
         timeout = _T.DEFAULT_WRITE_TIMEOUT if name in _WRITE_TOOLS else _T.PIPE_TIMEOUT
         payload = live_call("pipe_call", _T.pipe_call, pid, cmd, timeout)
         payload = post_process_pipe_payload(name, payload, args, pid)
+        if name == "gp8_apply_edits" and args.get("response_mode") == "compact":
+            payload = _compact_apply_edits_payload(payload)
+        elif name == "gp8_get_score_summary" and args.get("compact") is True:
+            payload = _compact_score_summary_payload(payload)
+        elif name == "gp8_read_bars" and (args.get("fields") or args.get("omit_defaults")):
+            payload = _shape_read_bars_payload(payload, args.get("fields"), bool(args.get("omit_defaults")))
         is_error = payload.get("ok") is not True
         return live_call("_tool_content", _tool_content, payload, is_error)
     except PipeFailure as e:

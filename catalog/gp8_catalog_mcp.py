@@ -44,8 +44,8 @@ from gp8_catalog import (  # noqa: E402
 CATALOG_TOOL_NAMES = ("gp8_list_capabilities", "gp8_describe_capability")
 
 CATALOG_ALLOWED_ARGS = {
-    "gp8_list_capabilities": {"category", "target_level", "track_type", "query", "include_planned"},
-    "gp8_describe_capability": {"id"},
+    "gp8_list_capabilities": {"category", "target_level", "track_type", "query", "include_planned", "compact"},
+    "gp8_describe_capability": {"id", "compact"},
 }
 
 _CATEGORY_ENUM = [
@@ -83,6 +83,8 @@ CATALOG_TOOLS = [
                           "description": "Optional case-insensitive substring match on id/title/summary."},
                 "include_planned": {"type": "boolean", "default": False,
                                     "description": "Include planned (not implemented) capabilities; they are never executable."},
+                "compact": {"type": "boolean", "default": False,
+                            "description": "Return token-lean list (~4-5 KB instead of ~29 KB)."},
             },
             "additionalProperties": False,
         },
@@ -104,6 +106,8 @@ CATALOG_TOOLS = [
             "properties": {
                 "id": {"type": "string",
                        "description": "Capability id, e.g. set_fret, set_note, add_note, delete_note, replace_note, set_rhythm, set_dots, add_drum, add_midi, create_beat, remove_beat."},
+                "compact": {"type": "boolean", "default": False,
+                            "description": "Return token-lean spec without duplicate nested capability object (~1.5-2.5 KB)."},
             },
             "required": ["id"],
             "additionalProperties": False,
@@ -137,11 +141,15 @@ def validate_tool_args(tool: str, args) -> str | None:
                 return "%s must be a string" % key
         if "include_planned" in args and not isinstance(args["include_planned"], bool):
             return "include_planned must be a boolean"
+        if "compact" in args and not isinstance(args["compact"], bool):
+            return "compact must be a boolean"
         return None
     # gp8_describe_capability
     cid = args.get("id")
     if not isinstance(cid, str) or not cid:
         return "id must be a non-empty string"
+    if "compact" in args and not isinstance(args["compact"], bool):
+        return "compact must be a boolean"
     return None
 
 
@@ -152,11 +160,15 @@ def call_catalog_tool(tool: str, args) -> dict:
     try:
         if tool == "gp8_list_capabilities":
             filters = {k: v for k, v in args.items() if k in ("category", "target_level", "track_type", "query")}
-            payload = list_capabilities(filters, include_planned=bool(args.get("include_planned", False)))
+            payload = list_capabilities(
+                filters,
+                include_planned=bool(args.get("include_planned", False)),
+                compact=bool(args.get("compact", False)),
+            )
             payload["tool"] = tool
             return payload
         if tool == "gp8_describe_capability":
-            payload = describe_capability(args.get("id"))
+            payload = describe_capability(args.get("id"), compact=bool(args.get("compact", False)))
             payload["tool"] = tool
             return payload
     except CatalogError as e:

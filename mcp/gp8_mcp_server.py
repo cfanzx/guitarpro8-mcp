@@ -41,6 +41,7 @@ from gp8_tool_schemas import (
     _BEND_MODES, _SLIDE_TYPES, _W1_BAR_OPS, _W1_OPS, _TEMPO_UNIT_NAMES,
     _CHORD_TYPE_NAMES, _CHORD_TYPE_ALIASES, _DIRECTION_MARK_NAMES, _TRIPLET_FEEL_NAMES,
     _ACCENT_FLAG_NAMES, _ANTI_ACCENT_NAMES,
+    CORE_TOOL_NAMES, READ_BARS_FIELD_GROUPS, compact_tool_schema, select_tools,
 )
 from gp8_lifecycle import (
     _require_strict_bool, _P0B_ROOT, _P0B_SESSION, _p0b_load_session, _p0b_save_session,
@@ -86,15 +87,21 @@ def _dispatch_tool(name: str, args) -> dict:
     return tool_call(name, args)
 
 
-_T.configure_protocol(TOOLS, SERVER_INSTRUCTIONS, _dispatch_tool)
+def apply_server_profile(toolset: str = "full", compact_schema: bool = False) -> list[dict]:
+    selected = select_tools(TOOLS, toolset=toolset, compact_schema=compact_schema)
+    _T.set_protocol_tools(selected, toolset=toolset, compact_schema=compact_schema)
+    return selected
+
+
+_T.configure_protocol(TOOLS, SERVER_INSTRUCTIONS, _dispatch_tool, tool_selector=apply_server_profile)
 
 
 def handle_rpc(msg):
     return _T.handle_rpc(msg)
 
 
-def main() -> int:
-    return _T.main()
+def main(argv=None) -> int:
+    return _T.main(argv)
 
 
 # Bind the live entry module so transport/lifecycle/handler live-lookup helpers see

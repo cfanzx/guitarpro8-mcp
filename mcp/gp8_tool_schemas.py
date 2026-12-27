@@ -21,7 +21,7 @@ import gp8_effects_catalog as _effects_catalog
 
 
 SERVER_INSTRUCTIONS = (
-    "Facade over the Guitar Pro 8 in-process handler (Gp8HandM25.dll m25-0.19.1; 38 tools, "
+    "Facade over the Guitar Pro 8 in-process handler (Gp8HandM25.dll m25-0.19.2; 38 tools, "
     "69 implemented capabilities). Working-copy isolation protects original .gp files; "
     "F17 version gate locks GuitarPro.exe 8.1.5.31 + GPCore.dll hash (exeHashMatched diagnostic). "
     "Indexing: 1-based global bars, 1-based staff/voice, 0-based beat/note indices; "
@@ -57,7 +57,11 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                                          'description': 'Optional GuitarPro.exe PID; default auto-discovers.'},
                                  'document_id': {'type': 'string',
                                                  'description': 'Optional documentId guard; fails with '
-                                                                'document_id_mismatch if the active document differs.'}},
+                                                                'document_id_mismatch if the active document differs.'},
+                                 'compact': {'type': 'boolean',
+                                             'description': 'Return compact summary (~1.5-3 KB): replaces per-bar '
+                                                            'masterBars with masterBarChanges, slims tracks, drops '
+                                                            'conventions/unsupportedFields. Default false.'}},
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
  {'name': 'gp8_read_bars',
@@ -104,7 +108,16 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                                  'document_id': {'type': 'string',
                                                  'description': 'Optional documentId guard from gp8_get_score_summary; '
                                                                 'if given and the active document differs the call '
-                                                                'fails with document_id_mismatch.'}},
+                                                                'fails with document_id_mismatch.'},
+                                 'fields': {'type': 'array',
+                                            'items': {'type': 'string',
+                                                      'enum': ['meta', 'rhythm', 'notes', 'techniques', 'chords',
+                                                               'effects', 'duration_check']},
+                                            'description': 'Optional section projection filter; omit for all sections.'},
+                                 'omit_defaults': {'type': 'boolean',
+                                                   'description': 'Strip default false/0/null/empty fields, non-present '
+                                                                  'voices, legacy string alias, and top-level '
+                                                                  'conventions/unsupportedFields. Default false.'}},
                   'required': ['bar_from', 'bar_to'],
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
@@ -355,6 +368,11 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                                              'description': 'NOT supported (fail-closed): omit it or pass {}. Any '
                                                             'non-empty value is rejected with error '
                                                             'unsupported_parameter and zero writes.'},
+                                 'response_mode': {'type': 'string',
+                                                   'enum': ['full', 'compact'],
+                                                   'description': "Response verbosity: 'full' (default) or 'compact' "
+                                                                  '(on ok=true keeps revision/undo/backup/warnings/'
+                                                                  'counts and drops diff/readback/edit_results).'},
                                  'structure_ops': {'type': 'array',
                                                    'maxItems': 200,
                                                    'description': 'Optional ordered structure_ops (8): beat-level '
@@ -1629,15 +1647,15 @@ _ALLOWED_ARGS = {
     "gp8_list_windows": {"pid"},
     "gp8_dump_tree": {"pid", "depth"},
     "gp8_dump_actions": {"pid"},
-    "gp8_get_score_summary": {"pid", "document_id"},
-    "gp8_read_bars": {"pid", "track_ids", "bar_from", "bar_to", "document_id"},
+    "gp8_get_score_summary": {"pid", "document_id", "compact"},
+    "gp8_read_bars": {"pid", "track_ids", "bar_from", "bar_to", "document_id", "fields", "omit_defaults"},
     "gp8_get_changes": {"pid", "document_id", "since_revision"},
     "gp8_stack_state": {"pid", "document_id"},
     "gp8_get_cursor_state": {"pid", "document_id"},
     "gp8_version_gate": {"pid"},
     "gp8_get_document_state": {"pid", "document_id"},
     "gp8_apply_edits": {"pid", "document_id", "expected_revision", "target_scope",
-                        "request_id", "undo_policy", "protect", "edits", "structure_ops"},
+                        "request_id", "undo_policy", "protect", "response_mode", "edits", "structure_ops"},
     "gp8_undo": {"pid", "document_id", "steps", "request_id"},
     "gp8_redo": {"pid", "document_id", "steps"},
     "gp8_backup": {"pid", "document_id"},
@@ -1903,3 +1921,88 @@ _TRIPLET_FEEL_NAMES = {
 _ACCENT_FLAG_NAMES = {"staccato": 1, "staccatissimo": 2, "heavy": 4, "strong": 4,
                       "normal": 8, "tenuto": 16, "none": 0}
 _ANTI_ACCENT_NAMES = {"none": 0, "soft": 1, "normal": 2, "strong": 3}
+
+READ_BARS_FIELD_GROUPS = (
+    "meta", "rhythm", "notes", "techniques", "chords", "effects", "duration_check",
+)
+
+CORE_TOOL_NAMES = frozenset({
+    # Lifecycle & file safety (6)
+    "gp8_status", "gp8_attach", "gp8_open", "gp8_reopen", "gp8_save", "gp8_backup",
+    # Score read, state & edit (8)
+    "gp8_get_score_summary", "gp8_read_bars", "gp8_get_document_state", "gp8_stack_state",
+    "gp8_apply_edits", "gp8_undo", "gp8_redo", "gp8_add_track",
+    # Audio export & track/sound setup (4)
+    "gp8_export_wav", "gp8_set_track_meta", "gp8_list_soundbanks", "gp8_set_track_sound",
+    # Self-discovery (2)
+    "gp8_list_capabilities", "gp8_describe_capability",
+})
+
+
+def _compact_sentence(text: str, maxlen: int = 140) -> str:
+    s = " ".join(str(text or "").split())
+    if len(s) <= maxlen:
+        return s
+    idx = s.find(". ")
+    if 20 <= idx <= maxlen:
+        return s[:idx + 1]
+    return s[:maxlen - 1].rstrip() + "..."
+
+
+def _strip_nested_descriptions(node, level: int = 0):
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            if k == "description" and level > 0:
+                continue
+            out[k] = _strip_nested_descriptions(v, level + 1)
+        return out
+    if isinstance(node, list):
+        return [_strip_nested_descriptions(x, level) for x in node]
+    return node
+
+
+def compact_tool_schema(tool: dict) -> dict:
+    """Return a token-lean copy of a tool declaration without mutating the source."""
+    name = tool.get("name", "")
+    out = {
+        "name": name,
+        "description": _compact_sentence(tool.get("description", ""), 140),
+    }
+    schema = _strip_nested_descriptions(tool.get("inputSchema") or {}, 0)
+    if name == "gp8_apply_edits":
+        out["description"] = (
+            "Guarded atomic GP8 score write (1 Undo step). Keep op names from enum; "
+            "call gp8_describe_capability for op params; use response_mode='compact' for lean output."
+        )
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            ed_enum = ((((props.get("edits") or {}).get("items") or {}).get("properties") or {}).get("op") or {}).get("enum")
+            st_enum = ((((props.get("structure_ops") or {}).get("items") or {}).get("properties") or {}).get("op") or {}).get("enum")
+            ed_item = {"type": "object", "required": ["op"], "additionalProperties": True}
+            if isinstance(ed_enum, list) and ed_enum:
+                ed_item["properties"] = {"op": {"type": "string", "enum": list(ed_enum)}}
+            st_item = {"type": "object", "required": ["op"], "additionalProperties": True}
+            if isinstance(st_enum, list) and st_enum:
+                st_item["properties"] = {"op": {"type": "string", "enum": list(st_enum)}}
+            props["edits"] = {"type": "array", "maxItems": 200, "items": ed_item}
+            props["structure_ops"] = {"type": "array", "maxItems": 200, "items": st_item}
+    elif name == "gp8_get_score_summary":
+        out["description"] = "Read active GP8 score summary (documentId, revision, bars, tracks). Pass compact=true for lean output."
+    elif name == "gp8_read_bars":
+        out["description"] = "Read score bars (1-based bar_from..bar_to). Pass fields/omit_defaults=true for lean output."
+    out["inputSchema"] = schema
+    if "annotations" in tool:
+        out["annotations"] = dict(tool["annotations"])
+    return out
+
+
+def select_tools(tools=None, *, toolset: str = "full", compact_schema: bool = False) -> list[dict]:
+    """Select advertised tools for tools/list without mutating TOOLS."""
+    if toolset not in ("full", "core"):
+        raise ValueError("toolset must be 'full' or 'core' (got %r)" % (toolset,))
+    src = TOOLS if tools is None else tools
+    chosen = [t for t in src if toolset == "full" or t.get("name") in CORE_TOOL_NAMES]
+    if compact_schema:
+        return [compact_tool_schema(t) for t in chosen]
+    return list(chosen)

@@ -23,7 +23,7 @@ from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SERVER_NAME = "gp8-m25-mcp"
-SERVER_VERSION = "0.24.1"
+SERVER_VERSION = "0.24.2"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
@@ -390,7 +390,7 @@ def post_process_pipe_payload(name, payload, args, pid):
     payload.setdefault("tool", name)
     payload.setdefault("pid", pid)
     bpath = payload.get("backup_path")
-    if isinstance(bpath, str) and bpath and os.path.isfile(bpath):
+    if isinstance(bpath, str) and bpath and not payload.get("backup_sha256") and os.path.isfile(bpath):
         try:
             h = hashlib.sha256()
             with open(bpath, "rb") as fh:
@@ -425,13 +425,24 @@ def post_process_pipe_payload(name, payload, args, pid):
 _PROTOCOL_TOOLS = None
 _PROTOCOL_INSTRUCTIONS = None
 _PROTOCOL_TOOL_CALL = None
+_PROTOCOL_TOOL_SELECTOR = None
+_ACTIVE_TOOLSET = "full"
+_ACTIVE_COMPACT_SCHEMA = False
 
 
-def configure_protocol(tools, instructions, tool_call_fn) -> None:
-    global _PROTOCOL_TOOLS, _PROTOCOL_INSTRUCTIONS, _PROTOCOL_TOOL_CALL
+def configure_protocol(tools, instructions, tool_call_fn, tool_selector=None) -> None:
+    global _PROTOCOL_TOOLS, _PROTOCOL_INSTRUCTIONS, _PROTOCOL_TOOL_CALL, _PROTOCOL_TOOL_SELECTOR
     _PROTOCOL_TOOLS = tools
     _PROTOCOL_INSTRUCTIONS = instructions
     _PROTOCOL_TOOL_CALL = tool_call_fn
+    _PROTOCOL_TOOL_SELECTOR = tool_selector
+
+
+def set_protocol_tools(tools, *, toolset: str = "full", compact_schema: bool = False) -> None:
+    global _PROTOCOL_TOOLS, _ACTIVE_TOOLSET, _ACTIVE_COMPACT_SCHEMA
+    _PROTOCOL_TOOLS = tools
+    _ACTIVE_TOOLSET = toolset
+    _ACTIVE_COMPACT_SCHEMA = bool(compact_schema)
 
 
 
@@ -716,29 +727,44 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def main() -> int:
+def main(argv=None) -> int:
     global SERVER_HOST, SERVER_PORT, PIPE_TIMEOUT
+    env_compact = os.environ.get("GP8_MCP_COMPACT_SCHEMA", "").strip().lower() in ("1", "true", "yes", "on")
+    env_toolset = os.environ.get("GP8_MCP_TOOLSET", "full").strip().lower() or "full"
+    if env_toolset not in ("full", "core"):
+        env_toolset = "full"
     ap = argparse.ArgumentParser(description="Streamable HTTP MCP facade for the GP8 M2.5 handler named pipe.")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--log", default=None, help="JSONL log path (default: mcp-server-log.jsonl next to this script)")
     ap.add_argument("--pipe-timeout", type=float, default=DEFAULT_PIPE_TIMEOUT)
-    args = ap.parse_args()
+    ap.add_argument("--compact-schema", action="store_true", default=env_compact,
+                    help="Advertise token-lean tool schemas on tools/list (env: GP8_MCP_COMPACT_SCHEMA=1)")
+    ap.add_argument("--toolset", choices=("full", "core"), default=env_toolset,
+                    help="Advertised tools/list profile: 'full' (38 tools, default) or 'core' (20 core tools; "
+                         "all 38 remain callable on tools/call) (env: GP8_MCP_TOOLSET)")
+    args = ap.parse_args(argv)
     SERVER_HOST = args.host
     SERVER_PORT = args.port
     PIPE_TIMEOUT = args.pipe_timeout
     if args.log:
         set_log_path(args.log)
+    if _PROTOCOL_TOOL_SELECTOR is not None:
+        _PROTOCOL_TOOL_SELECTOR(toolset=args.toolset, compact_schema=args.compact_schema)
+    tools_bytes = len(json.dumps(_PROTOCOL_TOOLS or [], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
     httpd = Server((SERVER_HOST, SERVER_PORT), Handler)
-    print("%s %s listening on http://%s:%d/mcp (pid=%d, log=%s)"
-          % (SERVER_NAME, SERVER_VERSION, SERVER_HOST, SERVER_PORT, os.getpid(), _log_path), flush=True)
+    print("%s %s listening on http://%s:%d/mcp (pid=%d, toolset=%s, compact_schema=%s, tools=%d, schema_bytes=%d, log=%s)"
+          % (SERVER_NAME, SERVER_VERSION, SERVER_HOST, SERVER_PORT, os.getpid(),
+             _ACTIVE_TOOLSET, _ACTIVE_COMPACT_SCHEMA, len(_PROTOCOL_TOOLS or []), tools_bytes, _log_path), flush=True)
     log_record({"kind": "server", "event": "start", "pid": os.getpid(),
                 "host": SERVER_HOST, "port": SERVER_PORT, "version": SERVER_VERSION,
+                "toolset": _ACTIVE_TOOLSET, "compact_schema": _ACTIVE_COMPACT_SCHEMA,
+                "advertised_tools": len(_PROTOCOL_TOOLS or []), "schema_bytes": tools_bytes,
                 "log_path": _log_path})
     try:
         httpd.serve_forever(poll_interval=0.2)

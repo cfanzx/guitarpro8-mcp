@@ -133,7 +133,7 @@ if ($null -eq $proc) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $dismissed = 0
     while ($sw.Elapsed.TotalSeconds -lt $CloseTimeoutSeconds) {
-        Start-Sleep -Milliseconds 300
+        Start-Sleep -Milliseconds 120
         $proc.Refresh()
         if ($proc.HasExited) { break }
         if (Try-DismissSaveDialog -TargetPid $ProcessId) { $dismissed++ }
@@ -144,7 +144,7 @@ if ($null -eq $proc) {
         Write-Output ("close_main_window_sent_retry={0}" -f $sent2)
         $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
         while ($sw2.Elapsed.TotalSeconds -lt 6) {
-            Start-Sleep -Milliseconds 300
+            Start-Sleep -Milliseconds 120
             $proc.Refresh()
             if ($proc.HasExited) { break }
             if (Try-DismissSaveDialog -TargetPid $ProcessId) { $dismissed++ }

@@ -89,7 +89,7 @@ def _public_param(p: dict) -> dict:
     return {k: p.get(k) for k in _PARAM_FIELDS}
 
 
-def list_effects(category: str | None = None, query: str | None = None) -> dict:
+def list_effects(category: str | None = None, query: str | None = None, compact: bool = False) -> dict:
     """Return the concise effect list, optionally filtered by category / keyword."""
     reg = load_effects_catalog()
     effects = reg.get("effects", [])
@@ -102,8 +102,18 @@ def list_effects(category: str | None = None, query: str | None = None) -> dict:
             hay = " ".join(str(eff.get(k, "")) for k in ("id", "name", "category", "description")).lower()
             if q not in hay:
                 continue
-        out.append(_public_item(eff))
+        if compact:
+            out.append({k: eff.get(k) for k in ("id", "name", "category", "parameter_count")})
+        else:
+            out.append(_public_item(eff))
     counts = reg.get("counts", {})
+    if compact:
+        return {
+            "ok": True,
+            "compact": True,
+            "total": len(out),
+            "effects": out,
+        }
     return {
         "ok": True,
         "total": len(out),
@@ -114,7 +124,7 @@ def list_effects(category: str | None = None, query: str | None = None) -> dict:
     }
 
 
-def describe_effect(effect_id: str) -> dict:
+def describe_effect(effect_id: str, compact: bool = False) -> dict:
     """Return one effect's full spec (params + quirks).
 
     Unknown/malformed effect_id returns a structured error dict (ok=false) with
@@ -131,6 +141,24 @@ def describe_effect(effect_id: str) -> dict:
         return {"ok": False, "error": "unknown_effect",
                 "message": "unknown effect id: %r" % (effect_id,),
                 "effect_id": effect_id, "candidates": _suggest(effect_id, idx)}
+    if compact:
+        slim_params = [
+            {k: p.get(k) for k in ("index", "name", "min", "max", "default", "unit") if p.get(k) is not None}
+            for p in (eff.get("parameters") or [])
+        ]
+        out = {
+            "ok": True,
+            "compact": True,
+            "id": eff.get("id"),
+            "name": eff.get("name"),
+            "category": eff.get("category"),
+            "parameter_count": eff.get("parameter_count"),
+            "parameters": slim_params,
+        }
+        quirks = list(_QUIRKS.get(effect_id, []))
+        if quirks:
+            out["quirks"] = quirks
+        return out
     return {
         "ok": True,
         "id": eff.get("id"),
@@ -158,8 +186,8 @@ def _suggest(effect_id: str, idx: dict) -> list:
 EFFECTS_TOOL_NAMES = ("gp8_list_effects", "gp8_describe_effect")
 
 EFFECTS_ALLOWED_ARGS = {
-    "gp8_list_effects": {"category", "query"},
-    "gp8_describe_effect": {"effect_id"},
+    "gp8_list_effects": {"category", "query", "compact"},
+    "gp8_describe_effect": {"effect_id", "compact"},
 }
 
 EFFECTS_TOOLS = [
@@ -180,6 +208,8 @@ EFFECTS_TOOLS = [
                              "description": "Optional exact category filter (e.g. Reverb, Distortion)."},
                 "query": {"type": "string",
                           "description": "Optional case-insensitive substring on id/name/category/description."},
+                "compact": {"type": "boolean", "default": False,
+                            "description": "Return token-lean effect list (~4-5 KB instead of ~13 KB)."},
             },
             "additionalProperties": False,
         },
@@ -198,6 +228,8 @@ EFFECTS_TOOLS = [
             "properties": {
                 "effect_id": {"type": "string",
                               "description": "Effect id, e.g. A01_ComboTop30, M16_ChannelStrip, I01_VolumeAndPan."},
+                "compact": {"type": "boolean", "default": False,
+                            "description": "Return token-lean parameter spec."},
             },
             "required": ["effect_id"],
             "additionalProperties": False,
@@ -222,11 +254,15 @@ def validate_effects_tool_args(tool: str, args) -> str | None:
         for key in ("category", "query"):
             if key in args and not isinstance(args[key], str):
                 return "%s must be a string" % key
+        if "compact" in args and not isinstance(args["compact"], bool):
+            return "compact must be a boolean"
         return None
     # gp8_describe_effect
     eid = args.get("effect_id")
     if not isinstance(eid, str) or not eid:
         return "effect_id must be a non-empty string"
+    if "compact" in args and not isinstance(args["compact"], bool):
+        return "compact must be a boolean"
     return None
 
 
@@ -236,11 +272,15 @@ def call_effects_tool(tool: str, args) -> dict:
         args = {}
     try:
         if tool == "gp8_list_effects":
-            payload = list_effects(category=args.get("category"), query=args.get("query"))
+            payload = list_effects(
+                category=args.get("category"),
+                query=args.get("query"),
+                compact=bool(args.get("compact", False)),
+            )
             payload["tool"] = tool
             return payload
         if tool == "gp8_describe_effect":
-            payload = describe_effect(args.get("effect_id"))
+            payload = describe_effect(args.get("effect_id"), compact=bool(args.get("compact", False)))
             payload["tool"] = tool
             return payload
     except EffectsCatalogError as e:

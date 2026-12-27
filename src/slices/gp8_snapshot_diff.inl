@@ -317,9 +317,28 @@ static float safeCallHarmonicFretToFloat(uintptr_t fnAddr, int fretEnum) noexcep
     }
 }
 
-static bool buildSnapshot(Snapshot &s)
+struct SnapshotRescanFilter {
+    std::vector<int> tracks;
+    int barFrom = 1;
+    int barTo = 0;
+    bool trackDirty(size_t ti) const
+    {
+        for (size_t k = 0; k < tracks.size(); ++k)
+            if (tracks[k] == (int)ti)
+                return true;
+        return false;
+    }
+    bool barDirty(uint32_t bar1) const
+    {
+        return (int)bar1 >= barFrom && (int)bar1 <= barTo;
+    }
+};
+
+static bool buildSnapshot(Snapshot &s, const Snapshot *reuseBase = nullptr,
+                          const SnapshotRescanFilter *filter = nullptr)
 {
     s = Snapshot();
+    const bool partial = (reuseBase != nullptr && filter != nullptr && reuseBase->ok);
     uintptr_t gpcoreBase = moduleBase(L"GPCore.dll");
     if (gpcoreBase < 0x10000) {
         snapshotFail(s, "gpcore_missing", "GPCore.dll not loaded");
@@ -343,17 +362,36 @@ static bool buildSnapshot(Snapshot &s)
     s.idoc = ci.idoc;
     s.scorePtr = ci.score;
     s.documentId = ensureDocumentId(ci.view, ci.idoc, ci.score);
-    s.title = mainWindowTitle();
+    if (partial && (s.documentId != reuseBase->documentId || s.scorePtr != reuseBase->scorePtr)) {
+        snapshotFail(s, "partial_reuse_mismatch", "documentId/scorePtr changed");
+        return false;
+    }
+    s.title = partial ? reuseBase->title : mainWindowTitle();
 
-    std::string p30, p38;
-    readQStringValue(ci.data + 0x30, p30);
-    readQStringValue(ci.data + 0x38, p38);
-    s.path = !p30.empty() ? p30 : p38;
+    if (partial) {
+        s.path = reuseBase->path;
+    } else {
+        std::string p30, p38;
+        readQStringValue(ci.data + 0x30, p30);
+        readQStringValue(ci.data + 0x38, p38);
+        s.path = !p30.empty() ? p30 : p38;
+    }
 
     uintptr_t amutilsBase = moduleBase(L"AMUtils.dll");
 
     // ---- M2.5: MasterBars -> per-global-bar TripletFeel (bar-level canonical)
-    {
+    if (partial) {
+        std::vector<uintptr_t> mbs;
+        if (!readMasterBarPtrs(gpcoreBase, ci.score, mbs) || mbs.size() != reuseBase->barMeta.size()) {
+            snapshotFail(s, "partial_reuse_mismatch", "masterbar count changed");
+            return false;
+        }
+        s.barMeta = reuseBase->barMeta;
+        s.globalBarCount = reuseBase->globalBarCount;
+        s.tempoOk = reuseBase->tempoOk;
+        s.tempoDetail = reuseBase->tempoDetail;
+        s.tempoAutomations = reuseBase->tempoAutomations;
+    } else {
         std::vector<uintptr_t> mbs;
         uintptr_t mtForDirections = 0;
         readMasterTrackPtr(gpcoreBase, ci.score, mtForDirections);
@@ -483,7 +521,7 @@ static bool buildSnapshot(Snapshot &s)
     }
 
     // ---- task-50: global Tempo automations (no tempoValue/tempoUnit/tempoManager)
-    {
+    if (!partial) {
         uintptr_t mt = 0;
         if (readMasterTrackPtr(gpcoreBase, ci.score, mt)) {
             std::string tdetail;
@@ -515,15 +553,63 @@ static bool buildSnapshot(Snapshot &s)
     size_t nTracks = vecCount16(tv);
     if ((size_t)trackCountCall != nTracks)
         s.countMismatch = true;
-
-    std::vector<std::string> names;
-    std::string nameErr;
-    if (!readTracksNames(gpcoreBase, ci.score, names, nameErr)) {
-        snapshotFail(s, "score_read_failed", nameErr);
+    if (partial && nTracks != reuseBase->tracks.size()) {
+        snapshotFail(s, "partial_reuse_mismatch", "track count changed");
         return false;
     }
-    if (names.size() != nTracks)
-        s.countMismatch = true;
+
+    std::vector<std::string> names;
+    if (!partial) {
+        std::string nameErr;
+        if (!readTracksNames(gpcoreBase, ci.score, names, nameErr)) {
+            snapshotFail(s, "score_read_failed", nameErr);
+            return false;
+        }
+        if (names.size() != nTracks)
+            s.countMismatch = true;
+    }
+
+    // Pre-index reuseBase beats and filtered placeholders for O(1) untouched copy.
+    std::vector<std::pair<size_t, size_t>> baseTrackBeats;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::pair<size_t, size_t>> baseBarBeats;
+    std::vector<std::vector<Snapshot::PlaceholderKey>> baseTrackPh;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, std::vector<Snapshot::PlaceholderKey>> baseBarPh;
+    if (partial) {
+        baseTrackBeats.assign(nTracks, std::make_pair((size_t)0, (size_t)0));
+        baseTrackPh.resize(nTracks);
+        s.beats.reserve(reuseBase->beats.size() + 64);
+        size_t i = 0;
+        while (i < reuseBase->beats.size()) {
+            uint32_t tk = reuseBase->beats[i].track;
+            size_t j = i + 1;
+            while (j < reuseBase->beats.size() && reuseBase->beats[j].track == tk)
+                ++j;
+            if (tk < nTracks)
+                baseTrackBeats[tk] = std::make_pair(i, j);
+            if (filter->trackDirty(tk)) {
+                size_t bi0 = i;
+                while (bi0 < j) {
+                    uint32_t st = reuseBase->beats[bi0].staff;
+                    uint32_t br = reuseBase->beats[bi0].bar;
+                    size_t bi1 = bi0 + 1;
+                    while (bi1 < j && reuseBase->beats[bi1].staff == st && reuseBase->beats[bi1].bar == br)
+                        ++bi1;
+                    baseBarBeats[std::make_tuple(tk, st, br)] = std::make_pair(bi0, bi1);
+                    bi0 = bi1;
+                }
+            }
+            i = j;
+        }
+        for (size_t pi = 0; pi < reuseBase->filteredPlaceholders.size(); ++pi) {
+            const Snapshot::PlaceholderKey &pk = reuseBase->filteredPlaceholders[pi];
+            if (pk.track < nTracks) {
+                if (filter->trackDirty(pk.track))
+                    baseBarPh[std::make_tuple(pk.track, pk.staff, pk.bar)].push_back(pk);
+                else
+                    baseTrackPh[pk.track].push_back(pk);
+            }
+        }
+    }
 
     s.tracks.reserve(nTracks);
     for (size_t ti = 0; ti < nTracks; ++ti) {
@@ -532,11 +618,35 @@ static bool buildSnapshot(Snapshot &s)
             snapshotFail(s, "score_read_failed", "track_ptr_invalid");
             return false;
         }
+        if (partial && !filter->trackDirty(ti)) {
+            if (reuseBase->tracks[ti].rawPtr != track) {
+                snapshotFail(s, "partial_reuse_mismatch", "untouched track pointer changed");
+                return false;
+            }
+            TrackMeta tm = reuseBase->tracks[ti];
+            s.totalStaves += tm.staffCount;
+            for (size_t k = 0; k < tm.staffBarCounts.size(); ++k) {
+                s.totalStaffBars += (uint64_t)tm.staffBarCounts[k];
+                if (tm.staffBarCounts[k] > s.globalBarCount)
+                    s.globalBarCount = tm.staffBarCounts[k];
+            }
+            s.totalBeats += tm.beatCount;
+            s.totalNotes += tm.noteCount;
+            auto span = baseTrackBeats[ti];
+            for (size_t bi0 = span.first; bi0 < span.second; ++bi0)
+                s.beats.push_back(reuseBase->beats[bi0]);
+            for (size_t pi = 0; pi < baseTrackPh[ti].size(); ++pi) {
+                s.filteredPlaceholders.push_back(baseTrackPh[ti][pi]);
+                s.filteredEmptyPlaceholderBeats++;
+            }
+            s.tracks.push_back(std::move(tm));
+            continue;
+        }
         TrackMeta tm;
         tm.index = (uint32_t)ti;
         tm.rawPtr = track;
-        tm.rawName = (ti < names.size()) ? names[ti] : std::string();
-        tm.name = stripTrackIndexPrefix(tm.rawName, ti);
+        tm.rawName = partial ? reuseBase->tracks[ti].rawName : ((ti < names.size()) ? names[ti] : std::string());
+        tm.name = partial ? reuseBase->tracks[ti].name : stripTrackIndexPrefix(tm.rawName, ti);
         // Batch 2-B2: authoritative track-level lyrics (Track::lyrics() = embedded Lyrics*)
         {
             uintptr_t lp = 0;
@@ -697,12 +807,39 @@ static bool buildSnapshot(Snapshot &s)
             size_t nBars = vecCount16(bv);
             if (nBars != (size_t)barCountCall)
                 s.countMismatch = true;
+            if (partial && (si >= reuseBase->tracks[ti].staffBarCounts.size() ||
+                            nBars != (size_t)reuseBase->tracks[ti].staffBarCounts[si])) {
+                snapshotFail(s, "partial_reuse_mismatch", "staff bar count changed");
+                return false;
+            }
             tm.staffBarCounts.push_back((uint32_t)nBars);
             if ((uint32_t)nBars > s.globalBarCount)
                 s.globalBarCount = (uint32_t)nBars;
             s.totalStaffBars += (uint64_t)nBars;
 
             for (size_t bi = 0; bi < nBars; ++bi) {
+                if (partial && !filter->barDirty((uint32_t)(bi + 1))) {
+                    auto bkey = std::make_tuple((uint32_t)ti, (uint32_t)(si + 1), (uint32_t)(bi + 1));
+                    auto itb = baseBarBeats.find(bkey);
+                    if (itb != baseBarBeats.end()) {
+                        for (size_t k = itb->second.first; k < itb->second.second; ++k) {
+                            const BeatSample &ob = reuseBase->beats[k];
+                            tm.beatCount += 1;
+                            s.totalBeats += 1;
+                            tm.noteCount += (uint64_t)ob.notes.size();
+                            s.totalNotes += (uint64_t)ob.notes.size();
+                            s.beats.push_back(ob);
+                        }
+                    }
+                    auto itp = baseBarPh.find(bkey);
+                    if (itp != baseBarPh.end()) {
+                        for (size_t pk = 0; pk < itp->second.size(); ++pk) {
+                            s.filteredPlaceholders.push_back(itp->second[pk]);
+                            s.filteredEmptyPlaceholderBeats++;
+                        }
+                    }
+                    continue;
+                }
                 uintptr_t bar = 0;
                 if (!readSharedPtrRaw(bv.begin, bi, bar) || bar < 0x10000) {
                     s.nullBar++;
@@ -1690,6 +1827,27 @@ static std::shared_ptr<Snapshot> makeSnapshotEx(bool cache)
             cacheSnapshot(snap);
     }
     return snap;
+}
+
+static std::shared_ptr<Snapshot> makePartialSnapshot(const Snapshot &base,
+                                                     const SnapshotRescanFilter &filter,
+                                                     bool cache,
+                                                     bool *usedPartial = nullptr)
+{
+    std::shared_ptr<Snapshot> snap = std::make_shared<Snapshot>();
+    bool ok = buildSnapshot(*snap, &base, &filter);
+    if (ok) {
+        normalizeSnapshot(*snap);
+        snap->revision = computeRevision(*snap);
+        if (cache)
+            cacheSnapshot(snap);
+        if (usedPartial)
+            *usedPartial = true;
+        return snap;
+    }
+    if (usedPartial)
+        *usedPartial = false;
+    return makeSnapshotEx(cache);
 }
 
 static std::shared_ptr<Snapshot> makeSnapshot()

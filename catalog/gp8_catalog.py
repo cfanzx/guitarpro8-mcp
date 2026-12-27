@@ -134,8 +134,30 @@ def _public_item(cap: dict) -> dict:
     return item
 
 
+def _compact_cap_item(cap: dict) -> dict:
+    item = {
+        "id": cap.get("id"),
+        "category": cap.get("category"),
+        "target_level": cap.get("target_level"),
+        "summary": cap.get("summary"),
+    }
+    if cap.get("implemented") is not True:
+        item["implemented"] = False
+    return item
+
+
+def _compact_param(p: dict) -> dict:
+    out = {}
+    for k in ("name", "type", "required", "enum", "minimum", "maximum", "range", "default", "unit"):
+        if k in p and p[k] is not None:
+            if k == "required" and p[k] is False:
+                continue
+            out[k] = p[k]
+    return out
+
+
 def list_capabilities(filters: dict | None = None, include_planned: bool | None = None,
-                      implemented_only: bool | None = None) -> dict:
+                      implemented_only: bool | None = None, compact: bool = False) -> dict:
     """Return the concise capability list.
 
     filters keys: category, target_level, track_type, query, include_planned.
@@ -143,6 +165,7 @@ def list_capabilities(filters: dict | None = None, include_planned: bool | None 
     entries can be included with include_planned=True but stay implemented=false
     / executable=false. implemented_only=True is an explicit alias for the
     default (implemented_only=False includes planned entries).
+    Pass compact=True for a token-lean list (~4-5 KB instead of ~29 KB).
     """
     reg = load_registry()
     idx = _index(reg)
@@ -184,7 +207,14 @@ def list_capabilities(filters: dict | None = None, include_planned: bool | None 
             hay = " ".join(str(cap.get(k, "")) for k in ("id", "title", "summary")).lower()
             if query not in hay:
                 continue
-        out.append(_public_item(cap))
+        out.append(_compact_cap_item(cap) if compact else _public_item(cap))
+    if compact:
+        return {
+            "ok": True,
+            "compact": True,
+            "count": len(out),
+            "capabilities": out,
+        }
     return {
         "ok": True,
         "catalog_version": reg.get("catalog_version"),
@@ -198,8 +228,12 @@ def list_capabilities(filters: dict | None = None, include_planned: bool | None 
     }
 
 
-def describe_capability(capability_id: str) -> dict:
-    """Return the full description (params, examples, quirks, binding, tests)."""
+def describe_capability(capability_id: str, compact: bool = False) -> dict:
+    """Return the full description (params, examples, quirks, binding, tests).
+
+    Pass compact=True to omit the duplicated nested `capability` copy and verbose
+    test/readback boilerplate (~1.5-2.5 KB instead of ~15 KB).
+    """
     if not isinstance(capability_id, str) or not capability_id:
         raise CatalogError("invalid_capability_id", "capability_id must be a non-empty string")
     reg = load_registry()
@@ -209,6 +243,27 @@ def describe_capability(capability_id: str) -> dict:
         raise CatalogError("unknown_capability", "unknown capability id: %r" % (capability_id,),
                            capability_id=capability_id,
                            available=sorted(idx["by_id"].keys()))
+    if compact:
+        binding = cap.get("binding") or {}
+        out = {
+            "ok": True,
+            "compact": True,
+            "id": cap.get("id"),
+            "category": cap.get("category"),
+            "target_level": cap.get("target_level"),
+            "summary": cap.get("summary"),
+            "implemented": cap.get("implemented"),
+            "executable": cap.get("executable"),
+            "applicable_track_types": cap.get("applicable_track_types"),
+            "requires_existing_beat": cap.get("requires_existing_beat"),
+            "binding": {k: binding[k] for k in ("mcp_tool", "array", "op") if k in binding} if binding else None,
+            "params": [_compact_param(p) for p in (cap.get("params") or []) if isinstance(p, dict)],
+        }
+        for opt_k in ("param_constraints", "clear_mode", "mutual_exclusions", "known_quirks"):
+            v = cap.get(opt_k)
+            if v:
+                out[opt_k] = v
+        return out
     out = copy.deepcopy(cap)
     # Flattened full description: top-level id/params/... plus ok/catalog_version so
     # callers (and MCP clients) can use the payload directly. `capability` keeps an
