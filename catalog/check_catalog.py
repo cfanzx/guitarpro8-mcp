@@ -6,14 +6,15 @@ Checks (no GP8 required):
   1. capabilities.registry.json validates against capability.schema.json
      (tiny JSON-Schema subset validator bundled here; no third-party deps).
   2. ids are unique; implemented=true entries are executable, bound to a real
-     op, carry >=1 test binding, >=1 example, and their examples pass verify_args;
+     op or standalone workflow tool, carry >=1 test binding, >=1 example, and
+     their examples pass verify_args or the standalone input schema;
      planned entries are implemented=false/executable=false/binding=null and
      verify_args returns not_implemented.
   3. Every bound test exists in catalog/test_catalog.py and references the id.
   4. Server contract sync (unless --no-server): catalog edit/structure ops equal
-     the MCP server's registered ops minus test-only triggers; param names are
-     allowed by the server's key sets; rhythm enum matches; baseline version/hash
-     drift is reported as WARN.
+     the MCP server's registered ops minus test-only triggers. Check argument
+     allowlists, workflow parameter schemas, rhythm enum and advertised DLL.
+     Server baseline version/hash drift is reported as WARN.
 Exit: 0 no errors, 1 errors.
 """
 from __future__ import annotations
@@ -38,6 +39,8 @@ SCHEMA = os.path.join(HERE, "capability.schema.json")
 TEST_FILE = os.path.join(HERE, "test_catalog.py")
 SERVER_FILE = os.path.join(os.path.dirname(HERE), "mcp", "gp8_mcp_server.py")
 TEST_ONLY = {"seh", "seh_after_end", "sleep"}
+STYLESHEET_FIELDS = ["header_diagrams", "score_diagrams", "header_chord_names",
+                     "score_chord_names", "hide_empty_staves"]
 
 
 # ------------------------------------------------- tiny JSON Schema validator
@@ -178,6 +181,11 @@ def _function_block(src, name):
     return src[start:(m.end() + nxt.start()) if nxt else len(src)]
 
 
+def workflow_capabilities(reg):
+    """Only explicitly implemented standalone tools count as capabilities."""
+    return [c for c in reg.get("workflow_tools", []) if c.get("implemented") is True]
+
+
 def check_registry(reg, schema):
     errors = []
     warnings = []
@@ -189,14 +197,20 @@ def check_registry(reg, schema):
     if len(cat_ids) != len(set(cat_ids)):
         errors.append("categories: duplicate ids")
     caps = reg.get("capabilities", [])
+    workflows = workflow_capabilities(reg)
     planned = reg.get("planned", [])
-    all_ids = [c.get("id") for c in caps] + [p.get("id") for p in planned]
+    if len(caps) + len(workflows) != 70:
+        errors.append("expected 70 implemented capabilities, got %d" % (len(caps) + len(workflows)))
+    if [c.get("id") for c in workflows] != ["set_stylesheet"]:
+        errors.append("expected set_stylesheet as the standalone UI capability")
+    all_ids = [c.get("id") for c in caps + workflows + planned]
     if len(all_ids) != len(set(all_ids)):
-        errors.append("duplicate capability ids across capabilities/planned")
+        errors.append("duplicate capability ids across capabilities/workflow_tools/planned")
 
     test_src = _read_test_source()
-    for c in caps:
+    for c in caps + workflows:
         cid = c.get("id")
+        standalone = c in workflows
         if c.get("implemented") is not True or c.get("executable") is not True:
             errors.append("%s: capabilities[] entry must be implemented=true/executable=true" % cid)
         if c.get("status") != "implemented":
@@ -204,6 +218,16 @@ def check_registry(reg, schema):
         b = c.get("binding")
         if not isinstance(b, dict):
             errors.append("%s: implemented capability has no binding" % cid)
+        elif standalone:
+            if (c.get("category") != "ui" or c.get("target_level") != "score"
+                    or c.get("mcp_tool") != "gp8_set_stylesheet"
+                    or b != {"mcp_tool": "gp8_set_stylesheet", "pipe_token": "set_stylesheet"}):
+                errors.append("%s: invalid standalone UI binding" % cid)
+            if c.get("param_constraints") != [{"kind": "at_least_one", "fields": STYLESHEET_FIELDS}]:
+                errors.append("%s: wrong stylesheet fields or pipe order" % cid)
+            for key, spec in (("params", "param"), ("examples", "example"), ("tests", "test_ref")):
+                errors.extend(validate_schema(c.get(key), {"type": "array", "minItems": 1,
+                                             "items": {"$ref": "#/$defs/" + spec}}, schema, cid + "." + key))
         else:
             if b.get("op") != cid:
                 errors.append("%s: binding.op %r != id" % (cid, b.get("op")))
@@ -233,6 +257,15 @@ def check_registry(reg, schema):
         if not c.get("examples"):
             errors.append("%s: no examples" % cid)
         for i, ex in enumerate(c.get("examples", [])):
+            if standalone:
+                args = ex.get("args", {})
+                if not any(k in args for k in STYLESHEET_FIELDS):
+                    errors.append("%s: example[%d] has no stylesheet fields" % (cid, i))
+                errors.extend(validate_schema(args, {
+                    "type": "object", "properties": {p["name"]: p for p in params},
+                    "required": [p["name"] for p in params if p["required"]], "additionalProperties": False,
+                }, path="%s.example[%d]" % (cid, i)))
+                continue
             res = C.verify_args(cid, ex.get("args", {}))
             if not res.get("ok"):
                 errors.append("%s: example[%d] rejected: %s" % (cid, i, res.get("errors")))
@@ -294,8 +327,8 @@ def check_registry(reg, schema):
         if name in all_ids:
             errors.append("test-only op %r must not be registered in the catalog" % name)
 
-    infos.append("registry: %d implemented, %d planned, %d categories"
-                 % (len(caps), len(planned), len(cats)))
+    infos.append("registry: %d implemented (%d apply_edits, %d standalone), %d planned, %d categories"
+                 % (len(caps) + len(workflows), len(caps), len(workflows), len(planned), len(cats)))
     return errors, warnings, infos
 
 
@@ -335,14 +368,15 @@ def check_server(reg, server_path=SERVER_FILE):
                    "_STRUCT_ALLOWED_KEYS", "_RHYTHM_NAMES", "_ALLOWED_ARGS"):
             if not hasattr(authoritative, _k):
                 errors.append("split module gp8_tool_schemas missing %s" % _k)
-        for _k in ("_EDIT_OP_MAP", "_EDIT_ALLOWED_KEYS", "_STRUCT_ALLOWED_KEYS", "_RHYTHM_NAMES"):
+        for _k in ("_EDIT_OP_MAP", "_EDIT_ALLOWED_KEYS", "_STRUCT_ALLOWED_KEYS", "_RHYTHM_NAMES",
+                   "_ALLOWED_ARGS", "SERVER_INSTRUCTIONS"):
             if (hasattr(authoritative, _k) and hasattr(srv, _k)
                     and getattr(srv, _k) != getattr(authoritative, _k)):
                 errors.append("entry re-export %s differs from gp8_tool_schemas" % _k)
         if hasattr(authoritative, "TOOLS"):
             _names = [t.get("name") for t in authoritative.TOOLS]
-            if len(_names) != 38 or len(set(_names)) != 38:
-                errors.append("gp8_tool_schemas TOOLS must contain 38 unique tools (got %d/%d)"
+            if len(_names) != 39 or len(set(_names)) != 39:
+                errors.append("gp8_tool_schemas TOOLS must contain 39 unique tools (got %d/%d)"
                               % (len(_names), len(set(_names))))
             if [t.get("name") for t in getattr(srv, "TOOLS", [])] != _names:
                 errors.append("entry TOOLS differs from gp8_tool_schemas TOOLS")
@@ -354,6 +388,29 @@ def check_server(reg, server_path=SERVER_FILE):
                 errors.append("split module %s missing %s" % (_name, _need))
         infos.append("modules: %s verified" % ", ".join(sorted(split_modules)))
     map_src = authoritative or srv
+    tools = {t["name"]: t for t in map_src.TOOLS}
+    advertised = {name: set(t["inputSchema"]["properties"]) for name, t in tools.items()}
+    for name in sorted(advertised.keys() | map_src._ALLOWED_ARGS.keys()):
+        if advertised.get(name) != map_src._ALLOWED_ARGS.get(name):
+            errors.append("%s: inputSchema properties differ from _ALLOWED_ARGS" % name)
+    for cap in workflow_capabilities(reg):
+        name = cap["mcp_tool"]
+        tool = tools.get(name, {})
+        if (name not in srv.MIX_UI_TOOL_NAMES or name not in map_src._WRITE_TOOLS
+                or tool.get("annotations", {}).get("readOnlyHint") is not False):
+            errors.append("%s: expected an advertised UI write tool" % name)
+        inputs = tool.get("inputSchema", {})
+        props = {p["name"]: {k: v for k, v in p.items() if k not in ("name", "required")}
+                 for p in cap["params"]}
+        required = {p["name"] for p in cap["params"] if p["required"]}
+        if props != inputs.get("properties") or required != set(inputs.get("required", [])):
+            errors.append("%s: workflow params differ from full MCP input schema" % name)
+        for i, ex in enumerate(cap["examples"]):
+            errors.extend(validate_schema(ex["args"], inputs, path="%s.example[%d]" % (name, i)))
+    listed = srv._catalog_mcp.call_catalog_tool("gp8_list_capabilities", {})
+    if listed.get("count") != 70 or {c["id"] for c in listed.get("capabilities", [])} != {
+            c["id"] for c in reg["capabilities"] + workflow_capabilities(reg)}:
+        errors.append("MCP discovery differs from the 70 implemented registry capabilities")
     caps = reg.get("capabilities", [])
     edit_caps = {c["id"]: c for c in caps if (c.get("binding") or {}).get("array") == "edits"}
     struct_caps = {c["id"]: c for c in caps if (c.get("binding") or {}).get("array") == "structure_ops"}
@@ -390,6 +447,9 @@ def check_server(reg, server_path=SERVER_FILE):
                 errors.append("%s: rhythm enum mismatch with server _RHYTHM_NAMES" % cid)
     # baseline drift is informational (M3a is changing server/DLL in parallel)
     base = reg.get("baseline", {})
+    dll_version = base.get("dll_version")
+    if not dll_version or dll_version not in map_src.SERVER_INSTRUCTIONS:
+        errors.append("DLL baseline %r missing from SERVER_INSTRUCTIONS" % dll_version)
     cur_ver = getattr(srv, "SERVER_VERSION", None)
     with open(server_path, "rb") as fh:
         cur_sha = hashlib.sha256(fh.read()).hexdigest()

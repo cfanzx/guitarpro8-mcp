@@ -14,13 +14,17 @@
 //
 // Commands (all builds):
 //   ping / help / list_windows / dump_tree [depth] / score_chain
-//   score_summary
+//   score_summary [doc|-] [compact] [lint]
+//   doc_state [doc|-] [lite] [mix|mix=<track>] [mix_compact] [tabs|tabs_compact] [compact]
+//   mix_state [doc|-] [track|-] [compact]
+//   set_stylesheet <doc> <f1> <f2> <f3> <f4> <f5> [compact]
 //   read_bars <tracks|all> <bar_from> <bar_to> [document_id]
 //   get_changes <document_id> <since_revision>
 //   apply_edits <doc> <expected_rev> <request_id> <undo_policy>
 //               <tracksSpec> <barFrom-barTo> <staffsSpec> <voicesSpec> <editsSpec>
 //   undo <document_id> / redo <document_id> / stack_state <document_id>
-//   backup <document_id>
+//   backup <document_id> / save <document_id> [force] [clear_undo] [compact]
+//   list_documents [compact] / activate_document <document_id> / close_document <document_id> [discard]
 //
 // Test-only commands (GP8M25_TEST_ONLY build, Gp8HandM25-test.dll):
 //   test_macro_discard / test_macro_partial / test_macro_dep
@@ -40,6 +44,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -60,6 +66,11 @@
 #include <vector>
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+#include <QtCore/QJsonArray>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
 #include <QtCore/QList>
 #include <QtCore/QMetaObject>
 #include <QtCore/QMetaProperty>
@@ -68,11 +79,14 @@
 #include <QtWidgets/QAction>
 #include <QtWidgets/QMenu>
 #include <QtCore/QObject>
+#include <QtCore/QPointer>
 #include <QtCore/QString>
 #include <QtCore/QByteArray>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QWidget>
 #include <QtWidgets/QStackedWidget>
+#include <QtWidgets/QTabBar>
+#include <QtWidgets/QTabWidget>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "version.lib")
@@ -188,10 +202,8 @@ static std::string toUtf8(const QString &s)
     return std::string(ba.constData(), (size_t)ba.size());
 }
 
-static std::string jsonEscape(const std::string &s)
+static void appendJsonEscaped(std::string &o, const std::string &s)
 {
-    std::string o;
-    o.reserve(s.size() + 8);
     for (size_t i = 0; i < s.size(); ++i) {
         unsigned char c = (unsigned char)s[i];
         switch (c) {
@@ -212,13 +224,20 @@ static std::string jsonEscape(const std::string &s)
             }
         }
     }
+}
+
+static std::string jsonEscape(const std::string &s)
+{
+    std::string o;
+    o.reserve(s.size() + 8);
+    appendJsonEscaped(o, s);
     return o;
 }
 
 static void appendJsonString(std::string &out, const std::string &s)
 {
     out.push_back('"');
-    out += jsonEscape(s);
+    appendJsonEscaped(out, s);
     out.push_back('"');
 }
 
@@ -657,7 +676,7 @@ static bool readMsvcString(uintptr_t addr, std::string &out) noexcept
         return false;
     if (sz == 0)
         return true;
-    out.resize((size_t)sz);
+    try { out.resize((size_t)sz); } catch (...) { return false; }
     if (res >= 16) {
         uint64_t ptr = 0;
         memcpy(&ptr, raw, 8);
@@ -685,7 +704,16 @@ struct ViewSearch {
     int bestScore = -1;
 };
 
-static ViewSearch searchDocumentViews()
+struct DocumentTab {
+    QWidget *view = nullptr;
+    QStackedWidget *stack = nullptr;
+    QWidget *page = nullptr;
+    int index = -1;
+    bool current = false;
+    bool visible = false;
+};
+
+static ViewSearch searchDocumentViews(std::vector<DocumentTab> *tabs = nullptr)
 {
     ViewSearch s;
     const QList<QWidget *> ws = QApplication::allWidgets();
@@ -696,26 +724,29 @@ static ViewSearch searchDocumentViews()
         if (cn != "gp::gui::IDocumentView" && cn != "gp::base::DocumentView")
             continue;
         s.count++;
-        bool vis = w->isVisible();
-        bool cur = false;
-        QWidget *p = w->parentWidget();
-        int guard = 0;
-        while (p && guard++ < 16) {
-            if (classNameOf(p) == "QStackedWidget") {
-                QStackedWidget *st = qobject_cast<QStackedWidget *>(p);
-                if (st && st->currentWidget() == w) {
-                    cur = true;
-                    break;
-                }
-            }
-            p = p->parentWidget();
+        DocumentTab tab;
+        tab.view = w;
+        tab.visible = w->isVisible();
+        // The document may be wrapped in a page widget. Only the nearest
+        // containing stack selects the document, not an outer workspace stack.
+        for (QWidget *page = w; page && page->parentWidget(); page = page->parentWidget()) {
+            auto *stack = qobject_cast<QStackedWidget *>(page->parentWidget());
+            if (!stack) continue;
+            int index = stack->indexOf(page);
+            if (index < 0) continue;
+            tab.stack = stack;
+            tab.page = page;
+            tab.index = index;
+            tab.current = stack->currentWidget() == page;
+            break;
         }
-        int sc = (cur ? 2 : 0) + (vis ? 1 : 0);
+        if (tabs) tabs->push_back(tab);
+        int sc = (tab.current ? 2 : 0) + (tab.visible ? 1 : 0);
         if (sc > s.bestScore) {
             s.bestScore = sc;
             s.best = w;
-            s.bestCurrent = cur;
-            s.bestVisible = vis;
+            s.bestCurrent = tab.current;
+            s.bestVisible = tab.visible;
         }
     }
     return s;
@@ -749,20 +780,16 @@ struct ChainInfo {
     uintptr_t scoreCtrl = 0;
 };
 
-static bool resolveChain(ChainInfo &ci)
+static bool resolveViewChain(ChainInfo &ci, QWidget *view)
 {
-    ViewSearch vs = searchDocumentViews();
-    ci.viewCount = vs.count;
-    if (!vs.best) {
+    if (!view) {
         ci.error = "no_document_view";
         return false;
     }
-    ci.view = vs.best;
-    ci.viewPtr = (uintptr_t)vs.best;
-    ci.viewVisible = vs.bestVisible;
-    ci.viewCurrent = vs.bestCurrent;
-    ci.viewClass = classNameOf(vs.best);
-    ci.viewObjectName = toUtf8(vs.best->objectName());
+    ci.view = view;
+    ci.viewPtr = (uintptr_t)view;
+    ci.viewClass = classNameOf(view);
+    ci.viewObjectName = toUtf8(view->objectName());
 
     uint64_t impl = 0, idoc = 0, idocCtrl = 0, data = 0, score = 0, scoreCtrl = 0;
     if (!readU64(ci.viewPtr + 0x30, impl) || impl < 0x10000) {
@@ -799,6 +826,15 @@ static bool resolveChain(ChainInfo &ci)
     }
     ci.ok = true;
     return true;
+}
+
+static bool resolveChain(ChainInfo &ci, std::vector<DocumentTab> *tabs = nullptr)
+{
+    ViewSearch vs = searchDocumentViews(tabs);
+    ci.viewCount = vs.count;
+    ci.viewVisible = vs.bestVisible;
+    ci.viewCurrent = vs.bestCurrent;
+    return resolveViewChain(ci, vs.best);
 }
 
 // ---------------------------------------------------------- document identity
@@ -1345,6 +1381,7 @@ struct RequestUndoRecord {
     bool inFlight = false;
     bool uncertain = false;
     bool failed = false;      // completed with an error (rolled back or rejected after write start)
+    bool undoHistoryInvalidated = false;
     std::string outcome;      // "committed" | "rolled_back" | "uncertain" | "in_flight" | "failed"
 };
 static std::mutex g_reqRecMutex;
@@ -3267,6 +3304,7 @@ struct StructOp {
     int fromBar = 0, toBar = 0;     // set_time_signature / set_key_signature
     int accidentalCount = 0; bool isMajor = true, transposeAsSharps = true; // set_key_signature
     std::string sectionLetter, sectionText; bool sectionPresent = true; // task-63 set_section
+    bool anacrusis = false;
 };
 
 struct ApplyReq {
@@ -3306,9 +3344,19 @@ static bool parseStructureSpec(const std::string &spec, std::vector<StructOp> &o
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].empty()) continue;
         std::vector<std::string> f = splitBy(items[i], ',');
-        if (f.size() != 8) { err = "structure_field_count"; return false; }
         StructOp o;
         o.op = lowerCopy(f[0]);
+        if (o.op == "setanacrusis") {
+            if (f.size() != 7) { err = "structure_field_count"; return false; }
+            if ((f[1] != "0" && f[1] != "1") || f[2] != "0" || f[3] != "0" ||
+                f[4] != "0" || f[5] != "-" || f[6] != "0") {
+                err = "invalid_set_anacrusis"; return false;
+            }
+            o.anacrusis = f[1] == "1";
+            out.push_back(o);
+            continue;
+        }
+        if (f.size() != 8) { err = "structure_field_count"; return false; }
         // task-59: document/bar structure ops use an op-specific 8-field layout.
         if (o.op == "addbars" || o.op == "removebars" || o.op == "settempo" ||
             o.op == "settimesig" || o.op == "setkeysig" || o.op == "setsection") {
@@ -4672,7 +4720,7 @@ static int32_t barVoiceBeatCount(const Snapshot &s, int track, int staff, int ba
 static bool isDocStructureOp(const std::string &op)
 {
     return op == "addbars" || op == "removebars" || op == "settempo" ||
-           op == "settimesig" || op == "setkeysig" || op == "setsection";
+           op == "settimesig" || op == "setkeysig" || op == "setsection" || op == "setanacrusis";
 }
 
 static std::string docStructError(const char *code, const std::string &detail, int index = -1,
@@ -4709,6 +4757,7 @@ static std::string doApplyDocStructureOps(const ApplyReq &req, const std::shared
 
     uint32_t curCount = before->globalBarCount;
     uint32_t simCount = curCount;
+    std::optional<bool> expectedAnacrusis;
     for (size_t i = 0; i < req.structureOps.size(); ++i) {
         const StructOp &s = req.structureOps[i];
         auto fail = [&](const char *code, const std::string &d) {
@@ -4731,6 +4780,10 @@ static std::string doApplyDocStructureOps(const ApplyReq &req, const std::shared
             if (!(req.barFrom == 1 && (uint32_t)req.barTo >= before->globalBarCount))
                 return fail("scope_violation", "remove_bars requires target_scope covering all current bars");
             simCount -= rm;
+        } else if (s.op == "setanacrusis") {
+            if (!simCount || req.barFrom != 1 || req.barTo < 1)
+                return fail("scope_violation", "set_anacrusis requires the first master bar");
+            expectedAnacrusis = s.anacrusis;
         } else if (s.op == "settempo") {
             if (s.bpm < 10.0 || s.bpm > 500.0 || s.unit < 0 || s.unit > 5)
                 return fail("invalid_tempo", "bpm must be 10..500 and unit 0..5");
@@ -4803,6 +4856,14 @@ static std::string doApplyDocStructureOps(const ApplyReq &req, const std::shared
             } else if (s.op == "removebars") {
                 // Score wrappers are 0-based MasterBar indexes; validate args are 1-based inclusive.
                 wrRemoveBarRange(w, (unsigned)(s.first - 1), (unsigned)(s.last - 1));
+            } else if (s.op == "setanacrusis") {
+                // An unchanged flag may add no command. Never undo a prior edit for that case.
+                unsigned prev = wrUndoCount(w);
+                bool called = safeCallVoidBool(gb + RVA_SCORE_SET_ANACRUSIS, w.score, s.anacrusis);
+                unsigned now = wrUndoCount(w);
+                if (now > prev) committed += now - prev;
+                if (!called) { writeError = "set_anacrusis_failed"; break; }
+                continue;
             } else if (s.op == "settempo") {
                 wrSetTempo(w, s.label, s.unit, (float)s.bpm);
             } else if (s.op == "setsection") {
@@ -4899,6 +4960,13 @@ static std::string doApplyDocStructureOps(const ApplyReq &req, const std::shared
     } else {
         if (after->globalBarCount != simCount) {
             ok = false; verifyDetail = "global_bar_count_mismatch";
+        }
+        if (ok && expectedAnacrusis.has_value()) {
+            if (after->barMeta.empty() || !after->barMeta[0].flagsOk) {
+                ok = false; verifyDetail = "anacrusis_readback_unavailable";
+            } else if (after->barMeta[0].hasAnacrusis != *expectedAnacrusis) {
+                ok = false; verifyDetail = "anacrusis_readback_mismatch";
+            }
         }
         // per-track staff bar counts must change consistently for add/remove
         if (ok) {
@@ -5087,6 +5155,8 @@ static std::string doApplyDocStructureOps(const ApplyReq &req, const std::shared
              ",\"time\":";
         if (bm.timeOk) o += "\"" + std::to_string((long long)bm.timeNum) + "/" + std::to_string((long long)bm.timeDen) + "\"";
         else o += "null";
+        o += ",\"hasAnacrusis\":" + jsonBool(bm.hasAnacrusis) + ",\"flagsOk\":" + jsonBool(bm.flagsOk);
+        o += ",\"hasFermata\":" + jsonBool(bm.hasFermata) + ",\"fermataOk\":" + jsonBool(bm.fermataOk);
         o += ",\"key\":";
         if (bm.keyOk) o += "{\"accidentalCount\":" + std::to_string((long long)bm.keyAccidental) +
                          ",\"isMajor\":" + (bm.keyMajor ? "true" : "false") +
@@ -6745,7 +6815,7 @@ static std::string doApplyEdits(const ApplyReq &req)
                 if (!safeCallBool(w.gpcoreBase + RVA_INSTRUMENTSET_ISPERCUSSIONKIT,
                                   (const void *)(uintptr_t)tm.instrumentType, isKit) || !isKit)
                     return fail("not_a_drum_track", "add_drum requires a percussion/drum track");
-                if (e.staff < 1 || e.staff > tm.staffCount)
+                if (e.staff < 1 || (size_t)e.staff > tm.staffCount)
                     return fail("staff_out_of_range", "staff not found");
                 uintptr_t iset = wrTrackInstrumentSet(w, tm.rawPtr);
                 VecRaw arts;
@@ -9662,6 +9732,8 @@ static std::string doStackOp(const std::string &docId, const char *cmdName, int 
                 o += ",\"note\":\"this request was already rolled back or rejected\"}";
                 return o;
             }
+            if (rec.undoHistoryInvalidated)
+                return errorJson(cmdName, "undo_conflict", "request predates a clear_undo operation");
             // Stale-revision guard must run BEFORE the stack-depth conflict check: a later
             // write (B) both moves the revision and adds an undo step, and callers expect
             // undo_revision_mismatch for that case (B stays intact, nothing is undone).
@@ -10291,181 +10363,15 @@ static std::string versionGateJson(const char *cmdName)
     return o;
 }
 
-// ---------------------------------------------------------- M3a document state
-static bool readQtProperty(QObject *obj, const char *name, QVariant &out)
-{
-    if (!obj) return false;
-    const QMetaObject *mo = obj->metaObject();
-    if (!mo) return false;
-    int pi = mo->indexOfProperty(name);
-    if (pi < 0) return false;
-    QMetaProperty p = mo->property(pi);
-    out = p.read(obj);
-    return out.isValid();
-}
+#include "slices/gp8_documents.inl"
 
-static QByteArray qstringBytes(const QVariant &v)
-{
-    return v.toString().toUtf8();
-}
-
-static std::string docStateJson(const std::string &requestedDoc)
-{
-    ChainInfo ci;
-    if (!resolveChain(ci))
-        return errorJson("doc_state", "no_active_document", ci.error);
-    if (ci.viewCount > 1 && !ci.viewCurrent)
-        return errorJson("doc_state", "no_active_document", "no_current_document_view");
-    std::string curDoc = ensureDocumentId(ci.view, ci.idoc, ci.score);
-    if (!requestedDoc.empty() && requestedDoc != curDoc) {
-        std::string o = "{\"ok\":false,\"cmd\":\"doc_state\",\"error\":\"document_id_mismatch\",\"requestedDocumentId\":";
-        appendJsonString(o, requestedDoc);
-        o += ",\"currentDocumentId\":";
-        appendJsonString(o, curDoc);
-        o += "}";
-        return o;
-    }
-    QObject *docObj = reinterpret_cast<QObject *>(ci.idoc);
-    QVariant vDirty, vOpened, vSave;
-    bool dirtyOk = readQtProperty(docObj, "isDirty", vDirty);
-    bool dirty = dirtyOk ? vDirty.toBool() : false;
-    if (!dirtyOk) {
-        // fallback: IDocument+0x10 -> Data+0x0a (bool), per research/backup/backup-research.md
-        unsigned char b = 0;
-        if (safeCopy(&b, (const void *)(ci.data + 0x0a), 1)) {
-            dirty = (b != 0);
-            dirtyOk = true;
-        }
-    }
-    bool openedOk = readQtProperty(docObj, "openedFilePath", vOpened);
-    bool saveOk = readQtProperty(docObj, "saveFilePath", vSave);
-    std::shared_ptr<Snapshot> snap = makeSnapshot();
-    std::string o = "{\"ok\":true,\"cmd\":\"doc_state\",\"dll\":\"Gp8HandM25\",\"dllVersion\":";
-    appendJsonString(o, kDllVersion);
-    o += ",\"documentId\":";
-    appendJsonString(o, curDoc);
-    o += ",\"isDirty\":";
-    o += dirty ? "true" : "false";
-    o += ",\"isDirtyOk\":";
-    o += dirtyOk ? "true" : "false";
-    o += ",\"openedFilePath\":";
-    if (openedOk) appendJsonString(o, qstringBytes(vOpened).constData());
-    else o += "null";
-    o += ",\"saveFilePath\":";
-    if (saveOk) appendJsonString(o, qstringBytes(vSave).constData());
-    else o += "null";
-    o += ",\"revision\":";
-    if (snap && snap->ok) appendJsonString(o, snap->revision);
-    else o += "null";
-    o += ",\"note\":\"isDirty/openedFilePath/saveFilePath via IDocument Qt properties\"";
-    o += "}";
-    return o;
-}
-
-static std::string saveDocumentJson(const std::string &arg)
-{
-    std::vector<std::string> st = splitTokens(arg);
-    std::string requestedDoc = st.empty() ? std::string() : st[0];
-    bool forceSave = (st.size() >= 2 && lowerCopy(st[1]) == "force");
-    ChainInfo ci;
-    if (!resolveChain(ci))
-        return errorJson("save", "no_active_document", ci.error);
-    if (ci.viewCount > 1 && !ci.viewCurrent)
-        return errorJson("save", "no_active_document", "no_current_document_view");
-    std::string curDoc = ensureDocumentId(ci.view, ci.idoc, ci.score);
-    if (!requestedDoc.empty() && requestedDoc != curDoc) {
-        std::string o = "{\"ok\":false,\"cmd\":\"save\",\"error\":\"document_id_mismatch\",\"requestedDocumentId\":";
-        appendJsonString(o, requestedDoc);
-        o += ",\"currentDocumentId\":";
-        appendJsonString(o, curDoc);
-        o += "}";
-        return o;
-    }
-    QObject *docObj = reinterpret_cast<QObject *>(ci.idoc);
-    QVariant vDirty, vOpened, vSave;
-    bool dirtyOk = readQtProperty(docObj, "isDirty", vDirty);
-    bool openedOk = readQtProperty(docObj, "openedFilePath", vOpened);
-    bool saveOk = readQtProperty(docObj, "saveFilePath", vSave);
-    if (!dirtyOk || !openedOk || !saveOk)
-        return errorJson("save", "document_state_unavailable", "isDirty/openedFilePath/saveFilePath properties unavailable");
-    bool dirty = vDirty.toBool();
-    std::string opened = qstringBytes(vOpened).constData();
-    std::string savePath = qstringBytes(vSave).constData();
-    if (!dirty && !forceSave)
-        return errorJson("save", "save_not_dirty", "document is not dirty; nothing to save");
-    if (opened.empty() || savePath.empty())
-        return errorJson("save", "unsaved_document_unbound", "openedFilePath/saveFilePath is empty");
-    if (opened != savePath)
-        return errorJson("save", "save_binding_mismatch", "openedFilePath != saveFilePath");
-    if (savePath.find("://") != std::string::npos)
-        return errorJson("save", "save_path_not_local", "saveFilePath is not a local filesystem path");
-    if (savePath.size() < 3 || (savePath[savePath.size() - 3] != '.') ||
-        (tolower((unsigned char)savePath[savePath.size() - 2]) != 'g') ||
-        (tolower((unsigned char)savePath[savePath.size() - 1]) != 'p'))
-        return errorJson("save", "save_path_not_gp", "saveFilePath must end with .gp");
-    QString qSavePath = vSave.toString();
-    std::wstring wSavePath(reinterpret_cast<const wchar_t *>(qSavePath.utf16()), (size_t)qSavePath.size());
-    DWORD attr = GetFileAttributesW(wSavePath.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
-        return errorJson("save", "save_path_missing", "bound .gp file does not exist");
-    HANDLE h = CreateFileW(wSavePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE)
-        return errorJson("save", "save_path_not_writable", "bound .gp file is not writable");
-    CloseHandle(h);
-    {
-        WriteCtx wchk;
-        std::string werr;
-        if (makeWriteCtx(ci, wchk, werr)) {
-            if (readMacroDepth((uintptr_t)wchk.commandStack) != 0)
-                return errorJson("save", "save_while_macro", "a macro/operation is active; refusing to save");
-        }
-    }
-    uintptr_t mainBase = (uintptr_t)GetModuleHandleW(NULL);
-    bool ret = false;
-    try {
-        // task-71 B1: true Ctrl+S Save path = IDocument::save(SavePermissionOption=0), RVA 0x3D3580.
-        ret = ((bool (__cdecl *)(void *, int))(mainBase + 0x3D3580))((void *)ci.idoc, 0) != 0;
-    } catch (...) {
-        return errorJson("save", "save_ui_error", "IDocument::save threw");
-    }
-    QVariant vDirty2, vOpened2, vSave2;
-    bool dirtyOk2 = readQtProperty(docObj, "isDirty", vDirty2);
-    bool openedOk2 = readQtProperty(docObj, "openedFilePath", vOpened2);
-    bool saveOk2 = readQtProperty(docObj, "saveFilePath", vSave2);
-    bool dirty2 = dirtyOk2 ? vDirty2.toBool() : true;
-    std::string opened2 = openedOk2 ? std::string(qstringBytes(vOpened2).constData()) : std::string();
-    std::string save2 = saveOk2 ? std::string(qstringBytes(vSave2).constData()) : std::string();
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    unsigned long long fsize = 0;
-    bool fileOk = GetFileAttributesExW(wSavePath.c_str(), GetFileExInfoStandard, &fad) != 0;
-    if (fileOk) fsize = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-    bool effective = ret && dirtyOk2 && !dirty2 && opened2 == opened && save2 == savePath;
-    std::string o = "{\"ok\":";
-    o += effective ? "true" : "false";
-    o += ",\"cmd\":\"save\",\"dll\":\"Gp8HandM25\",\"dllVersion\":";
-    appendJsonString(o, kDllVersion);
-    o += ",\"documentId\":";
-    appendJsonString(o, curDoc);
-    o += ",\"saved\":"; o += effective ? "true" : "false";
-    o += ",\"forced\":"; o += forceSave ? "true" : "false";
-    o += ",\"rawReturn\":"; o += ret ? "true" : "false";
-    o += ",\"isDirtyBefore\":"; o += dirty ? "true" : "false";
-    o += ",\"isDirtyAfter\":"; o += dirty2 ? "true" : "false";
-    o += ",\"isDirtyOkAfter\":"; o += dirtyOk2 ? "true" : "false";
-    o += ",\"saveFilePath\":"; appendJsonString(o, save2);
-    o += ",\"openedFilePath\":"; appendJsonString(o, opened2);
-    o += ",\"fileExistsAfter\":"; o += fileOk ? "true" : "false";
-    o += ",\"fileSizeAfter\":" + std::to_string(fsize);
-    if (!effective) {
-        o += ",\"error\":\"save_not_effective\",\"detail\":\"IDocument::save(0) returned but isDirty/paths/file were not verified\""; o += "}";
-    } else {
-        o += ",\"note\":\"true IDocument::save(SavePermissionOption=0); saveToFile is not used. Save Error modal on write failure and UI auto-backup side effect are not reproduced; preflight checks are fail-closed before the call.\"}";
-    }
-    return o;
-}
+// The mix reader and save/doc_state handlers share the same status fields.
+static void appendMixStatus(std::string &o, const ChainInfo &ci, uintptr_t gb,
+                            const std::string &revision, bool includeMaximum);
 
 #include "slices/gp8_mix_rse.inl"
+#include "slices/gp8_save_undo.inl"
+#include "slices/gp8_stylesheet.inl"
 #include "slices/gp8_ui_window.inl"
 struct GpTrackOpaque {};
 
@@ -10505,21 +10411,10 @@ static bool safeReleaseSharedTrack(void *spBuf)
 
 static size_t readTrackSoundsCount(uintptr_t gb, uintptr_t trackPtr, bool &okOut)
 {
-    okOut = false;
-    uintptr_t vec = 0;
-    if (!safeCallPtr(gb + RVA_TRACK_SOUNDS, (const void *)trackPtr, vec) || vec < 0x10000)
-        return 0;
-    uintptr_t begin = 0, end = 0;
-    if (!readU64(vec, begin) || !readU64(vec + 8, end) || end < begin)
-        return 0;
-    uintptr_t bytes = end - begin;
-    if ((bytes % 8) != 0)
-        return 0;
-    size_t cnt = (size_t)(bytes / 8);
-    if (cnt > 256)
-        return 0;
-    okOut = true;
-    return cnt;
+    uintptr_t first = 0;
+    size_t count = SIZE_MAX;
+    okOut = readTrackSoundPtr(gb, trackPtr, 0, first, &count) || count == 0;
+    return okOut ? count : 0;
 }
 
 struct ViewsSnap {
@@ -10879,6 +10774,279 @@ static std::string testSaveToFileJson(const std::string &path)
 #endif
 }
 
+// ----------------------------------------------------- score_summary projections
+// Work from the same Snapshot as the legacy response. No full JSON round-trip
+// for compact requests, and lint always sees every voice, even past the cap.
+static void appendCompactSummaryTrack(std::string &o, const TrackMeta &t)
+{
+    o += "{\"index\":" + std::to_string(t.index) + ",\"name\":";
+    appendJsonString(o, t.name);
+    o += ",\"shortName\":";
+    appendJsonString(o, t.shortName);
+    o += ",\"volume\":" + std::to_string(t.volume) + ",\"pan\":" + std::to_string(t.pan);
+    o += ",\"staffCount\":" + std::to_string(t.staffCount) + ",\"staffBarCounts\":[";
+    for (size_t i = 0; i < t.staffBarCounts.size(); ++i) {
+        if (i) o += ',';
+        o += std::to_string(t.staffBarCounts[i]);
+    }
+    o += "],\"beatCount\":" + std::to_string(t.beatCount) + ",\"noteCount\":" + std::to_string(t.noteCount);
+    o += ",\"instrumentType\":" + jsonOptInt(t.instrumentTypeOk, t.instrumentType);
+    o += ",\"stringed\":" + jsonBool(t.stringed) + ",\"tuningSupported\":" + jsonBool(t.tuningSupported);
+    o += ",\"stringCount\":";
+    o += t.staffTunings.empty() ? "null" : std::to_string(t.staffTunings.front().stringCount);
+    if (!t.staffTunings.empty()) o += ",\"tuning\":" + tuningToJson(t.staffTunings.front(), 1);
+    if (t.staffCount > 1) {
+        o += ",\"tunings\":[";
+        for (size_t i = 0; i < t.staffTunings.size(); ++i) {
+            if (i) o += ',';
+            o += tuningToJson(t.staffTunings[i], (int)i + 1);
+        }
+        o += ']';
+    }
+    if (t.lyrics.ok) {
+        unsigned lines = 0;
+        for (const auto &line : t.lyrics.text) if (!line.empty()) ++lines;
+        if (lines) o += ",\"lyricsLineCount\":" + std::to_string(lines);
+    }
+    o += '}';
+}
+
+static bool sameSummarySignature(const BarMeta &a, const BarMeta &b)
+{
+    return a.timeOk == b.timeOk && (!a.timeOk || (a.timeNum == b.timeNum && a.timeDen == b.timeDen)) &&
+           a.keyOk == b.keyOk && (!a.keyOk || (a.keyAccidental == b.keyAccidental && a.keyMajor == b.keyMajor)) &&
+           a.hasTripletFeel == b.hasTripletFeel && (!a.hasTripletFeel || a.tripletFeel == b.tripletFeel);
+}
+
+static void appendCompactMasterBars(std::string &o, const Snapshot &s)
+{
+    o += ",\"masterBarCount\":" + std::to_string(s.globalBarCount) + ",\"masterBarChanges\":[";
+    // readTempoAutomations sorts by bar and position. Walk it once instead
+    // of rescanning the whole tempo list for each bar.
+    size_t tempo = 0;
+    const size_t bars = std::min<size_t>(s.globalBarCount, s.barMeta.size());
+    for (size_t i = 0; i < bars; ++i) {
+        const BarMeta &b = s.barMeta[i];
+        const size_t start = tempo;
+        while (tempo < s.tempoAutomations.size() && s.tempoAutomations[tempo].barIndex == i) ++tempo;
+        const bool event = b.repeatStart || b.repeatEnd || b.repeatCount || (b.alternateEndingMask & 0xffu) ||
+                           !b.directions.empty() || b.hasSection || b.hasAnacrusis || b.hasFreeTime || start != tempo;
+        if (i && !event && sameSummarySignature(b, s.barMeta[i - 1])) continue;
+        if (i) o += ',';
+        o += "{\"bar\":" + std::to_string(i + 1);
+        if (b.timeOk)
+            o += ",\"timeSignature\":\"" + std::to_string(b.timeNum) + "/" + std::to_string(b.timeDen) + "\"";
+        if (b.keyOk) {
+            const int n = std::clamp(b.keyAccidental, -32, 32);
+            o += ",\"keySignature\":{\"text\":\"";
+            o += b.keyMajor ? 'M' : 'm';
+            o.append((size_t)std::abs(n), n < 0 ? 'b' : '#');
+            o += "\",\"accidentalCount\":" + std::to_string(b.keyAccidental) +
+                 ",\"isMajor\":" + jsonBool(b.keyMajor) + "}";
+        }
+        if (b.hasTripletFeel && !b.tripletFeel.empty() && b.tripletFeel != "None") {
+            o += ",\"tripletFeel\":";
+            appendJsonString(o, b.tripletFeel);
+        }
+        if (b.repeatStart) o += ",\"repeatStart\":true";
+        if (b.repeatEnd) o += ",\"repeatEnd\":true";
+        if (b.hasAnacrusis) o += ",\"hasAnacrusis\":true";
+        if (b.hasFreeTime) o += ",\"hasFreeTime\":true";
+        if (b.repeatCount) o += ",\"repeatCount\":" + std::to_string(b.repeatCount);
+        if (b.alternateEndingMask & 0xffu) {
+            o += ",\"alternateEndings\":[";
+            bool first = true;
+            for (unsigned e = 0; e < 8; ++e) {
+                if (!(b.alternateEndingMask & (1u << e))) continue;
+                if (!first) o += ',';
+                first = false;
+                o += std::to_string(e + 1);
+            }
+            o += ']';
+        }
+        if (!b.directions.empty()) {
+            o += ",\"directions\":[";
+            for (size_t k = 0; k < b.directions.size(); ++k) {
+                if (k) o += ',';
+                o += std::to_string(b.directions[k]);
+            }
+            o += ']';
+        }
+        if (b.hasSection) {
+            o += ",\"section\":{";
+            if (!b.sectionLetter.empty()) {
+                o += "\"letter\":";
+                appendJsonString(o, b.sectionLetter);
+            }
+            if (!b.sectionText.empty()) {
+                if (!b.sectionLetter.empty()) o += ',';
+                o += "\"text\":";
+                appendJsonString(o, b.sectionText);
+            }
+            o += '}';
+        }
+        if (start != tempo) {
+            o += ",\"tempoChangesInBar\":[";
+            for (size_t k = start; k < tempo; ++k) {
+                if (k != start) o += ',';
+                o += tempoAutomationJson(s.tempoAutomations[k]);
+            }
+            o += ']';
+        }
+        o += '}';
+    }
+    o += ']';
+}
+
+static std::string compactSummaryJson(const Snapshot &s)
+{
+    std::string o;
+    o.reserve(2048 + 384 * s.tracks.size());
+    o += "{\"ok\":true,\"cmd\":\"score_summary\",\"compact\":true,\"pid\":";
+    o += std::to_string(GetCurrentProcessId());
+    o += ",\"documentId\":";
+    appendJsonString(o, s.documentId);
+    o += ",\"revision\":";
+    appendJsonString(o, s.revision);
+    o += ",\"title\":";
+    appendJsonString(o, s.title);
+    o += ",\"path\":";
+    appendJsonString(o, s.path);
+    o += ",\"globalBarCount\":" + std::to_string(s.globalBarCount) + ",\"staves\":" + std::to_string(s.totalStaves);
+    o += ",\"counts\":{\"tracks\":" + std::to_string(s.tracks.size()) + ",\"staffBars\":" + std::to_string(s.totalStaffBars);
+    o += ",\"beats\":" + std::to_string(s.totalBeats) + ",\"notes\":" + std::to_string(s.totalNotes) + "}";
+    o += ",\"tempoOk\":" + jsonBool(s.tempoOk) + ",\"tempoAutomations\":[";
+    for (size_t i = 0; i < s.tempoAutomations.size(); ++i) {
+        if (i) o += ',';
+        o += tempoAutomationJson(s.tempoAutomations[i]);
+    }
+    o += "],\"sections\":[";
+    bool first = true;
+    for (const auto &b : s.barMeta) {
+        if (!b.sectionOk || !b.hasSection) continue;
+        if (!first) o += ',';
+        first = false;
+        o += "{\"bar\":" + std::to_string(b.bar) + ",\"letter\":";
+        appendJsonString(o, b.sectionLetter);
+        o += ",\"text\":";
+        appendJsonString(o, b.sectionText);
+        o += '}';
+    }
+    o += "],\"barDurationMismatch\":{";
+    size_t count = 0;
+    for (const auto &c : s.barDurationChecks) {
+        if (!c.mismatch || ++count > 20) continue;
+        o += count == 1 ? "\"issues\":[" : ",";
+        o += barDurationCheckJson(c);
+    }
+    if (count) o += "],";
+    o += "\"count\":" + std::to_string(count);
+    if (count > 20) o += ",\"issues_truncated\":true";
+    o += '}';
+    appendCompactMasterBars(o, s);
+    o += ",\"tracks\":[";
+    for (size_t i = 0; i < s.tracks.size(); ++i) {
+        if (i) o += ',';
+        appendCompactSummaryTrack(o, s.tracks[i]);
+    }
+    o += "]}";
+    return o;
+}
+
+static bool summaryTextBlank(const std::string &text)
+{
+    return text.empty() || QString::fromUtf8(text.data(), (int)text.size()).trimmed().isEmpty();
+}
+
+static std::string scoreLintJson(const Snapshot &s)
+{
+    std::string warnings;
+    unsigned warningCount = 0;
+    auto warn = [&](const char *code) {
+        if (warningCount++) warnings += ',';
+        warnings += "{\"code\":\"";
+        warnings += code;
+        warnings += '"';
+    };
+    auto warnBars = [&](const char *code, const std::set<uint32_t> &bars) {
+        if (bars.empty()) return;
+        warn(code);
+        warnings += ",\"count\":" + std::to_string(bars.size()) + ",\"sampleBars\":[";
+        unsigned sample = 0;
+        for (uint32_t bar : bars) {
+            if (sample == 10) break;
+            if (sample++) warnings += ',';
+            warnings += std::to_string(bar);
+        }
+        warnings += "]}";
+    };
+    if (summaryTextBlank(s.title)) {
+        warn("empty_title");
+        warnings += ",\"message\":\"The score has no title.\"}";
+    }
+    std::set<uint32_t> mismatchBars, emptySections;
+    bool shortFirst = false;
+    for (const auto &c : s.barDurationChecks) {
+        if (!c.mismatch || c.bar == 0) continue;
+        mismatchBars.insert(c.bar);
+        // buildSnapshot has already compared the reduced rational durations.
+        if (c.bar == 1 && c.reason == "duration_sum_short_of_theory") shortFirst = true;
+    }
+    warnBars("bar_duration_mismatch", mismatchBars);
+    if (shortFirst && !s.barMeta.empty() && !s.barMeta.front().hasAnacrusis) {
+        warn("anacrusis_suspected");
+        warnings += ",\"bar\":1,\"message\":\"Bar 1 is short. Check whether it is a pickup bar.\"}";
+    }
+    if (s.globalBarCount && s.globalBarCount <= s.barMeta.size() && s.barMeta[s.globalBarCount - 1].hasFermata) {
+        warn("fermata_in_last_bar");
+        warnings += ",\"bar\":" + std::to_string(s.globalBarCount) +
+                    ",\"message\":\"Check the fermata beat position to avoid a mid-bar playback pause.\"}";
+    }
+    for (const auto &b : s.barMeta) {
+        if (b.hasSection && summaryTextBlank(b.sectionLetter) && summaryTextBlank(b.sectionText))
+            emptySections.insert(b.bar);
+    }
+    warnBars("empty_section_labels", emptySections);
+    return "{\"ok\":" + jsonBool(warningCount == 0) + ",\"warningCount\":" + std::to_string(warningCount) +
+           ",\"warnings\":[" + warnings + "]}";
+}
+
+static std::string scoreSummaryJson(const std::string &arg)
+{
+    const auto tokens = splitTokens(arg);
+    std::string wantDoc;
+    bool compact = false, lint = false;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const auto &token = tokens[i];
+        if (token == "compact" && !compact) compact = true;
+        else if (token == "lint" && !lint) lint = true;
+        else if (i == 0) {
+            if (token != "-") wantDoc = token;
+        } else {
+            return errorJson("score_summary", "invalid_argument", "usage: score_summary [doc|-] [compact] [lint]");
+        }
+    }
+
+    const auto s = makeSnapshot();
+    if (!wantDoc.empty() && s->documentId != wantDoc) {
+        std::string o = "{\"ok\":false,\"cmd\":\"score_summary\",\"error\":\"document_id_mismatch\",\"expected\":";
+        appendJsonString(o, wantDoc);
+        o += ",\"actual\":";
+        appendJsonString(o, s->documentId);
+        o += "}";
+        return o;
+    }
+    if (!s->ok || (!compact && !lint)) return summaryJson(*s, "score_summary");
+    std::string o = compact ? compactSummaryJson(*s) : summaryJson(*s, "score_summary");
+    if (lint) {
+        o.pop_back(); // Both serializers return a closed JSON object.
+        o += ",\"lint\":";
+        o += scoreLintJson(*s);
+        o += '}';
+    }
+    return o;
+}
+
 static std::string handleCommand(const std::string &raw)
 {
     std::string line = raw;
@@ -10937,9 +11105,13 @@ static std::string handleCommand(const std::string &raw)
     }
     if (cmd == "help") {
         return "{\"ok\":true,\"cmd\":\"help\",\"dll\":\"Gp8HandM25\",\"dllVersion\":\"" + std::string(kDllVersion) + "\","
-               "\"commands\":[\"ping\",\"list_windows\",\"dump_tree [depth]\",\"score_chain\",\"score_summary\","
+               "\"commands\":[\"ping\",\"list_windows\",\"dump_tree [depth]\",\"score_chain\",\"score_summary [doc|-] [compact] [lint]\","
                "\"read_bars <tracks|all> <bar_from> <bar_to> [document_id]\","
                "\"get_changes <document_id> <since_revision>\","
+               "\"list_documents [compact]\",\"activate_document <document_id>\",\"close_document <document_id> [discard]\","
+               "\"save <document_id> [force] [clear_undo] [compact]\","
+               "\"doc_state [doc|-] [lite] [mix|mix=<track>] [mix_compact] [tabs|tabs_compact] [compact]\","
+               "\"mix_state [doc|-] [track|-] [compact]\",\"set_stylesheet <doc> <f1> <f2> <f3> <f4> <f5> [compact]\","
                "\"apply_edits <doc> <expected_rev> <request_id> <undo_policy> <tracksSpec> <barFrom-barTo> "
                "<staffsSpec> <voicesSpec> <editsSpec>\","
                "\"undo <document_id>\",\"redo <document_id>\",\"stack_state <document_id>\",\"backup <document_id>\","
@@ -11014,6 +11186,11 @@ static std::string handleCommand(const std::string &raw)
             return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
         return dispatchToGui([arg]() { return getUiStateJson(arg); }, kGuiReadTimeoutMs);
     }
+    if (cmd == "set_stylesheet") {
+        if (!g_guiReady.load())
+            return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
+        return dispatchToGui([arg]() { return setStylesheetJson(arg); }, g_guiWriteTimeoutMs);
+    }
     if (cmd == "set_track_visibility") {
         if (!g_guiReady.load())
             return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
@@ -11044,10 +11221,32 @@ static std::string handleCommand(const std::string &raw)
             return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
         return dispatchToGui([arg]() { return saveDocumentJson(arg); }, kGuiDiagTimeoutMs);
     }
+    if (cmd == "list_documents") {
+        if (!g_guiReady.load())
+            return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
+        return dispatchToGui([arg]() { return listDocumentsJson(arg); }, kGuiDiagTimeoutMs);
+    }
+    if (cmd == "activate_document") {
+        if (!g_guiReady.load())
+            return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
+        return dispatchToGui([arg]() { return activateDocumentJson(arg); }, kGuiDiagTimeoutMs);
+    }
+    if (cmd == "close_document") {
+        if (!g_guiReady.load())
+            return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
+        return dispatchToGui([arg]() { return closeDocumentJson(arg); }, g_guiWriteTimeoutMs);
+    }
+    if (cmd == "mix_state") {
+        if (!g_guiReady.load())
+            return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
+        if (arg.find("compact") != std::string::npos) mixEffectNames();
+        return dispatchToGui([arg]() { return getMixStateJson(arg); }, kGuiReadTimeoutMs);
+    }
     if (cmd == "doc_state") {
         if (!g_guiReady.load())
             return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
-        return dispatchToGui([arg]() { return docStateJson(arg); }, kGuiDiagTimeoutMs);
+        if (arg.find("mix_compact") != std::string::npos) mixEffectNames();
+        return dispatchToGui([arg]() { return docStateJson(arg); }, kGuiReadTimeoutMs);
     }
 #ifdef GP8M25_TEST_ONLY
     if (cmd == "test_save_to_file") {
@@ -11059,20 +11258,7 @@ static std::string handleCommand(const std::string &raw)
     if (cmd == "score_summary") {
         if (!g_guiReady.load())
             return "{\"ok\":false,\"error\":\"gui_not_ready\"}";
-        std::string wantDoc = arg;
-        while (!wantDoc.empty() && (wantDoc.back() == ' ' || wantDoc.back() == '\t')) wantDoc.pop_back();
-        return dispatchToGui([wantDoc]() {
-            std::shared_ptr<Snapshot> s = makeSnapshot();
-            if (!wantDoc.empty() && s->documentId != wantDoc) {
-                std::string o = "{\"ok\":false,\"cmd\":\"score_summary\",\"error\":\"document_id_mismatch\",\"expected\":";
-                appendJsonString(o, wantDoc);
-                o += ",\"actual\":";
-                appendJsonString(o, s->documentId);
-                o += "}";
-                return o;
-            }
-            return summaryJson(*s, "score_summary");
-        }, kGuiReadTimeoutMs);
+        return dispatchToGui([arg]() { return scoreSummaryJson(arg); }, kGuiReadTimeoutMs);
     }
     if (cmd == "cursor_state") {
         if (!g_guiReady.load())

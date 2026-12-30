@@ -8,7 +8,8 @@ param(
     [switch]$AllowExistingGuitarPro,
     [int]$WaitMainWindowSeconds = 90,
     [int]$WaitGuiReadySeconds = 20,
-    [int]$PostWindowSettleMs = 800
+    [int]$PostWindowSettleMs = 800,
+    [switch]$Detached = $true
 )
 if (-not $WorkDir) { $WorkDir = $PSScriptRoot }
 if (-not $WorkDir) { $WorkDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
@@ -31,10 +32,26 @@ if (-not $GpExe) { throw "GuitarPro.exe not found: pass -GpExe <path> or set GP8
 # State is written to logs\gp8-run-<Tag>.json.
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'scripts\common-launch.ps1')
+
+function Start-Gp8Window {
+    param([string]$Executable, [string]$CopyPath, [bool]$Detach)
+    $directory = Split-Path -Parent $Executable
+    if ($Detach) {
+        $command = '"{0}" --open "{1}"' -f $Executable, $CopyPath
+        $childId = Start-DetachedCimProcess -CommandLine $command -WorkingDirectory $directory -ShowWindow 1 -Label GP8
+        if ($null -ne $childId) {
+            return Get-Process -Id $childId -ErrorAction Stop
+        }
+    }
+    return Start-Process -FilePath $Executable -ArgumentList @('--open', "`"$CopyPath`"") -WorkingDirectory $directory -PassThru
+}
+
 $OutDir = Join-Path $WorkDir 'logs'
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force $OutDir | Out-Null }
 if (-not (Test-Path -LiteralPath $Sample)) { throw "sample not found: $Sample" }
 if (-not (Test-Path -LiteralPath $GpExe)) { throw "GP8 not found: $GpExe" }
+$GpExe = (Resolve-Path -LiteralPath $GpExe).ProviderPath
 $dllPath = Join-Path $WorkDir $DllName
 if (-not (Test-Path -LiteralPath $dllPath)) { throw "DLL not found: $dllPath" }
 $existing = @(Get-Process -Name 'GuitarPro' -ErrorAction SilentlyContinue)
@@ -64,7 +81,7 @@ try {
     Write-Output ("dll={0}" -f $dllPath)
     Write-Output ("hand_log={0}" -f $logPath)
 
-    $proc = Start-Process -FilePath $GpExe -ArgumentList @('--open', "`"$copy`"") -WorkingDirectory (Split-Path $GpExe) -PassThru
+    $proc = Start-Gp8Window -Executable $GpExe -CopyPath $copy -Detach $Detached
     Write-Output ("started_pid={0}" -f $proc.Id)
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()

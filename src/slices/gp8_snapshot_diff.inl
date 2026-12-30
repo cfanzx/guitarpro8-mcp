@@ -213,6 +213,8 @@ struct BarMeta {
     bool flagsOk = false;
     bool hasAnacrusis = false;
     bool hasFreeTime = false;
+    bool hasFermata = false;
+    bool fermataOk = false; // readback only, deliberately excluded from rev3
     // Batch 2-B1: repeat / alternate endings / directions (per MasterBar)
     bool repeatOk = false;
     bool repeatStart = false;
@@ -455,6 +457,8 @@ static bool buildSnapshot(Snapshot &s, const Snapshot *reuseBase = nullptr,
                         }
                     }
                 }
+                bm.fermataOk = safeCallBool(gpcoreBase + RVA_MASTERBAR_HASFERMATA,
+                                            (const void *)mb, bm.hasFermata);
                 // task-50: anacrusis / free-time flags
                 {
                     bool ana = false, ft = false;
@@ -2915,6 +2919,7 @@ static std::string barMetaJson(const Snapshot &s, int bar1)
     o += ",\"tempoChangesInBar\":" + tempoChangesInBarJson(s, bar1);
     o += ",\"hasAnacrusis\":";
     o += bm.hasAnacrusis ? "true" : "false";
+    o += ",\"hasFermata\":" + jsonBool(bm.hasFermata) + ",\"fermataOk\":" + jsonBool(bm.fermataOk);
     o += ",\"hasFreeTime\":";
     o += bm.hasFreeTime ? "true" : "false";
     o += ",\"flagsOk\":";
@@ -3365,6 +3370,7 @@ static std::string readBarsJson(const ReadBarsParams &p)
                     o += ",\"section\":" + sectionJson(bm);
                     o += ",\"hasAnacrusis\":";
                     o += bm.hasAnacrusis ? "true" : "false";
+                    o += ",\"hasFermata\":" + jsonBool(bm.hasFermata) + ",\"fermataOk\":" + jsonBool(bm.fermataOk);
                     o += ",\"hasFreeTime\":";
                     o += bm.hasFreeTime ? "true" : "false";
                     o += ",\"flagsOk\":";
@@ -3373,7 +3379,7 @@ static std::string readBarsJson(const ReadBarsParams &p)
                     o += ",\"tripletFeel\":null,\"tripletFeelRaw\":null,\"tripletFeelPresent\":false"
                          ",\"tempo\":null,\"tempoChangesInBar\":[],\"timeSignature\":null,\"keySignature\":null,"
                          "\"section\":{\"present\":false,\"letter\":null,\"text\":null},"
-                         "\"hasAnacrusis\":false,\"hasFreeTime\":false,\"flagsOk\":false";
+                         "\"hasAnacrusis\":false,\"hasFermata\":false,\"fermataOk\":false,\"hasFreeTime\":false,\"flagsOk\":false";
                 }
                 o += ",\"barDurationMismatch\":" + barDurationRowJson(*snap, ti, (int)staffNo, barNo);
                 // Collect beats for this bar from the range.

@@ -8,18 +8,22 @@
 
 | Path | Lines | Role |
 | :--- | ---: | :--- |
-| `src/Gp8HandM25.cpp` | 11,431 | Native DLL core: pipe server, JSON parser, `apply_edits` planner/executor/verifier, undo/redo, backup |
-| `src/slices/gp8_snapshot_diff.inl` | 3,609 | Snapshot capture (`rev3`) and post-write diff verification |
-| `src/slices/gp8_ui_window.inl` | 1,052 | Window/UI helpers, dialogs, headless export hooks |
-| `src/slices/gp8_mix_rse.inl` | 765 | Mixer faders, RSE soundbank listing, track sound switching, WAV export |
-| `src/slices/gp8_rva_8_1_5_31.h` | 518 | GP 8.1.5.31 x64 RVA table and runtime path helpers |
-| `mcp/gp8_tool_schemas.py` | 1,945 | JSON Schema definitions for all 38 MCP tools |
-| `mcp/gp8_handlers_score.py` | 1,516 | Score read/write/edit/structure MCP tool handlers |
-| `mcp/gp8_transport.py` | 750 | Named-pipe client, protocol framing, retries |
-| `mcp/gp8_handlers_mix_ui.py` | 303 | Mixer, RSE soundbank, WAV export, UI MCP tool handlers |
-| `mcp/gp8_lifecycle.py` | 294 | GP8 launch/attach/restart/clean-shutdown lifecycle |
-| `mcp/gp8_mcp_server.py` | 105 | MCP server entrypoint (`v0.24.0`) |
-| `catalog/capabilities.registry.json` | 10,884 | Capability registry (`69 implemented / 0 planned`; query via Python, never page-read) |
+| `src/Gp8HandM25.cpp` | 11,768 | Native DLL core: pipe server, JSON parser, `apply_edits` planner/executor/verifier, undo/redo, backup, native `score_summary` compact/lint |
+| `src/slices/gp8_snapshot_diff.inl` | 3,773 | Snapshot capture (`rev3`, partial snapshot) and post-write diff verification |
+| `src/slices/gp8_mix_rse.inl` | 1,137 | Mixer faders, multi-sound effects, `mix_state`/`mixRevision`, RSE soundbank listing/switch, WAV export |
+| `src/slices/gp8_ui_window.inl` | 1,055 | Window/UI helpers, dialogs, stylesheet readback, headless export hooks |
+| `src/slices/gp8_rva_8_1_5_31.h` | 563 | GP 8.1.5.31 x64 unified RVA table (`kDllVersion = "m25-0.19.3"`) |
+| `src/slices/gp8_documents.inl` | 359 | Multi-tab document enumeration, native tab switching, no-modal close (`QPointer` fast check) |
+| `src/slices/gp8_save_undo.inl` | 291 | Composite `doc_state` (`lite`/`mix`/`tabs`/`compact`) and `save` (`clear_undo`/`compact`) |
+| `src/slices/gp8_stylesheet.inl` | 196 | Live 5-field stylesheet editing, `emitStyleSheetChanged` redraw/dirty, no-op fast path |
+| `mcp/gp8_tool_schemas.py` | 2,185 | JSON Schema definitions for all 39 MCP tools + `compact_tool_schema` (`core` 13.2 KB) |
+| `mcp/gp8_handlers_score.py` | 2,097 | Score read/write/edit/structure MCP handlers, composite IPC & legacy DLL fallback |
+| `mcp/gp8_transport.py` | 888 | Named-pipe client, protocol framing, retries, Win32 zombie process inspection (`v0.24.3`) |
+| `mcp/gp8_lifecycle.py` | 730 | Working-copy isolation, single-window tab open/reopen/attach, adaptive backoff polling |
+| `mcp/gp8_handlers_mix_ui.py` | 379 | Mixer, RSE soundbank, stylesheet, WAV export, UI MCP tool handlers (`doc_state lite` guard) |
+| `mcp/gp8_mcp_server.py` | 112 | MCP server entrypoint (`v0.24.3`) |
+| `scripts/common-launch.ps1` | 38 | Shared detached CIM `Win32_Process.Create` launcher helper |
+| `catalog/capabilities.registry.json` | 10,944 | Capability registry (`70 implemented / 0 planned`; query via Python, never page-read) |
 | `catalog/amoverloud-effects-catalog.json` | 12,050 | Effects catalog (query via Python, never page-read) |
 
 ---
@@ -30,12 +34,12 @@ Jump directly to the target line range (`StartLine` / `EndLine`) instead of read
 
 | Line Range | Section |
 | :--- | :--- |
-| `L1–L80` | Includes, globals, `#include "slices/gp8_rva_8_1_5_31.h"` |
-| `L82–L253` | Logging & string/JSON helpers |
-| `L254–L550` | Raw memory access helpers |
-| `L551–L923` | Qt/score helpers, document views, document identity, track names |
-| `L924–L1287` | M2.5 read helpers & MasterTrack automations (Tempo / SyncPoint / Sound) |
-| `L1288–L1418` | `#include "slices/gp8_snapshot_diff.inl"` + GUI thread dispatch |
+| `L1–L94` | Includes, globals, `#include "slices/gp8_rva_8_1_5_31.h"` |
+| `L95–L260` | Logging & string/JSON helpers |
+| `L261–L560` | Raw memory access helpers |
+| `L561–L935` | Qt/score helpers, document views, document identity, track names |
+| `L936–L1323` | M2.5 read helpers & MasterTrack automations (Tempo / SyncPoint / Sound) |
+| `L1324–L1455` | `#include "slices/gp8_snapshot_diff.inl"` + GUI thread dispatch |
 | `L1419–L1578` | JSON command parsing |
 | `L1579–L2311` | M2 write wrappers: lyrics (`L1697`), chords (`L1718`), techniques (`L1876`), structure (`L1949`), notation effects (`L2014`), Track B techniques & patterns (`L2041`), drums/pitched new-note (`L2107`), Step 1 helpers (`L2238`) |
 | `L2312–L2783` | Cursor isolation (`L2312`) & selection (`L2586`) |
@@ -47,8 +51,9 @@ Jump directly to the target line range (`StartLine` / `EndLine`) instead of read
 | `L8561–L9404` | Post-write verification (bar fields, accent, tempo, lyrics, snapshots) |
 | `L9405–L9990` | Undo / redo / state / backup handlers |
 | `L9991–L10316` | F17 version gate (`L9991`) & M3a document state (`L10143`) |
-| `L10317–L11076` | `#include "slices/gp8_mix_rse.inl"` & `#include "slices/gp8_ui_window.inl"` |
-| `L11077–L11431` | Named-pipe server (`L11077`), worker loop (`L11320`), DLL entry (`L11384`) |
+| `L10366–L10375` | `#include "slices/gp8_documents.inl"`, `gp8_mix_rse.inl`, `gp8_save_undo.inl`, `gp8_stylesheet.inl`, `gp8_ui_window.inl` |
+| `L10376–L11049` | `score_summary` native `compact` / `lint` & legacy test helpers |
+| `L11050–L11768` | Command router (`L11050`), named-pipe worker loop, `DllMain` (`L11725`) |
 
 ---
 

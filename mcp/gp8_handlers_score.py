@@ -11,12 +11,14 @@ from __future__ import annotations
 import math
 import os
 import sys
+from fractions import Fraction
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CATALOG_DIR = os.environ.get("GP8_CATALOG_DIR") or os.path.join(os.path.dirname(_HERE), "catalog")
 if _CATALOG_DIR not in sys.path:
     sys.path.insert(0, _CATALOG_DIR)
 import gp8_catalog_mcp as _catalog_mcp
+from gp8_catalog import _format_validation_error
 import gp8_effects_catalog as _effects_catalog
 
 import gp8_transport as _T
@@ -24,8 +26,9 @@ from gp8_transport import (RpcError, PipeFailure, live_call, _tool_content,
                            pipe_failure_result, post_process_pipe_payload, _resolve_pid)
 from gp8_lifecycle import _require_strict_bool
 from gp8_tool_schemas import (
-    _ALLOWED_ARGS, _WRITE_TOOLS, _EDIT_OP_MAP, _EDIT_ALLOWED_KEYS, _STRUCT_ALLOWED_KEYS,
-    _DOC_STRUCT_OPS, _RHYTHM_NAMES, _NOTE_REQUIRED_OPS, _TECH_EXTRA_ALLOWED, _FX_TOKENS,
+    _ALLOWED_ARGS, _WRITE_TOOLS, _EDIT_OP_MAP, _EDIT_ALLOWED_KEYS, _CATALOG_STRUCT_KEYS,
+    _DOC_STRUCT_OPS, _ANACRUSIS_OP, _ANACRUSIS_SPEC,
+    _RHYTHM_NAMES, _NOTE_REQUIRED_OPS, _TECH_EXTRA_ALLOWED, _FX_TOKENS,
     _FX_NOTE_OPS, _BEND_MODES, _SLIDE_TYPES, _W1_BAR_OPS, _W1_OPS, _TEMPO_UNIT_NAMES,
     _CHORD_TYPE_NAMES, _CHORD_TYPE_ALIASES, _DIRECTION_MARK_NAMES, _TRIPLET_FEEL_NAMES,
     _ACCENT_FLAG_NAMES, _ANTI_ACCENT_NAMES, READ_BARS_FIELD_GROUPS,
@@ -464,16 +467,21 @@ def _build_apply_edits_args(out: dict):
     for i, s in enumerate(structure_ops):
         if not isinstance(s, dict):
             raise RpcError(-32602, "Invalid params: structure_ops[%d] must be an object" % i)
-        unknown = set(s) - _STRUCT_ALLOWED_KEYS
+        op = s.get("op")
+        allowed = {"op", *_ANACRUSIS_SPEC["properties"]} if op == _ANACRUSIS_OP else _CATALOG_STRUCT_KEYS
+        unknown = set(s) - allowed
         if unknown:
             raise RpcError(-32602, "Invalid params: unknown field(s) in structure_ops[%d]: %s"
                            % (i, ", ".join(sorted(unknown))))
-        op = s.get("op")
-        if op not in ("create_beat", "remove_beat", "seh", "sleep") and op not in _DOC_STRUCT_OPS:
+        if not isinstance(op, str) or (op not in ("create_beat", "remove_beat", "seh", "sleep")
+                                      and op not in _DOC_STRUCT_OPS):
             raise RpcError(-32602, "Invalid params: structure_ops[%d].op must be one of %s"
                            % (i, ", ".join(sorted({"create_beat", "remove_beat"} | _DOC_STRUCT_OPS))))
         if op in _DOC_STRUCT_OPS:
-            if op == "add_bars":
+            if op == _ANACRUSIS_OP:
+                enabled = _require_strict_bool("structure_ops[%d].enabled" % i, s.get("enabled"))
+                struct_tokens.append("%s,%d,0,0,0,-,0" % (_ANACRUSIS_SPEC["pipe_token"], int(enabled)))
+            elif op == "add_bars":
                 idx = s.get("index")
                 cnt = s.get("count")
                 if not _is_int(cnt) or cnt < 1 or cnt > 64:
@@ -1142,6 +1150,30 @@ def _build_apply_edits_args(out: dict):
     return cmd, legacy_used
 
 
+def _validate_catalog_ops(args: dict) -> None:
+    """Send v1 ops to the catalog and retain source positions in mixed batches."""
+    structures = args.get("structure_ops")
+    positions = None
+    if isinstance(structures, list):
+        # The pickup extension has its own closed schema and wire validation.
+        positions = [i for i, op in enumerate(structures)
+                     if not (isinstance(op, dict) and op.get("op") == _ANACRUSIS_OP)]
+        if len(positions) != len(structures):
+            args = dict(args, structure_ops=[structures[i] for i in positions])
+    try:
+        _catalog_mcp.validate_apply_edits_request_or_raise(args)
+    except _catalog_mcp.CatalogValidationError as exc:
+        message = exc.message
+        if positions and exc.errors and exc.errors[0].get("array") == "structure_ops":
+            first = exc.errors[0]
+            original = positions[first["index"]]
+            if original != first["index"]:
+                message = _format_validation_error(dict(first, index=original))
+                if len(exc.errors) > 1:
+                    message += " (+%d more)" % (len(exc.errors) - 1)
+        raise RpcError(-32602, "Invalid params: " + message) from None
+
+
 def _validate_arguments(tool: str, args) -> dict:
     if args is None:
         args = {}
@@ -1157,9 +1189,13 @@ def _validate_arguments(tool: str, args) -> dict:
     out = dict(args)
     # Strict boolean safety switches: JSON Schema says boolean, but the server must not
     # treat truthy strings (e.g. "false") as true. Reject any non-bool before dispatch.
-    for _bool_key in ("allow_automation", "bypass", "force", "discard_unsaved", "allow_launch"):
+    for _bool_key in ("allow_automation", "bypass", "force", "clear_undo", "discard_unsaved",
+                      "same_window", "close_only", "allow_launch",
+                      "include_mix", "include_tabs", "include_lint", "new_tab", "activate", "mix_compact"):
         if _bool_key in out:
             _require_strict_bool(_bool_key, out[_bool_key])
+    if tool in ("gp8_get_document_state", "gp8_save", "gp8_set_stylesheet") and "compact" in out:
+        _require_strict_bool("compact", out["compact"])
     pid = out.get("pid")
     if pid is not None:
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -1209,13 +1245,23 @@ def _validate_arguments(tool: str, args) -> dict:
         if _effects_err:
             raise RpcError(-32602, "Invalid params: " + _effects_err)
     # <<< GP8_EFFECTS_CATALOG <<<
-    if tool == "gp8_get_score_summary":
+    if tool in ("gp8_get_score_summary", "gp8_get_document_state"):
         doc = out.get("document_id")
-        if doc is not None:
-            if not isinstance(doc, str) or not _no_whitespace(doc):
-                raise RpcError(-32602, "Invalid params: document_id must be a non-empty string without whitespace")
-        if "compact" in out and out["compact"] is not None:
-            out["compact"] = _require_strict_bool("compact", out["compact"])
+        # Unfiltered doc_state historically also accepts "" for the current tab.
+        implicit = tool == "gp8_get_document_state" and not out.get("include_mix") and doc == ""
+        if doc is not None and not implicit and (not isinstance(doc, str) or not _no_whitespace(doc) or "\0" in doc):
+            raise RpcError(-32602, "Invalid params: document_id must be a non-empty string without whitespace")
+        if tool == "gp8_get_score_summary" and out.get("compact") is not None:
+            _require_strict_bool("compact", out["compact"])
+
+    if tool == "gp8_get_document_state" and out.get("mix_compact") and not out.get("include_mix"):
+        raise RpcError(-32602, "Invalid params: mix_compact requires include_mix=true")
+
+    if tool == "gp8_get_document_state" and "track" in out:
+        if not out.get("include_mix"):
+            raise RpcError(-32602, "Invalid params: track requires include_mix=true")
+        if not _is_int(out["track"]) or out["track"] < 0:
+            raise RpcError(-32602, "Invalid params: track must be an integer >= 0")
 
     if tool == "gp8_read_bars":
         tids = out.get("track_ids")
@@ -1316,9 +1362,6 @@ def _validate_arguments(tool: str, args) -> dict:
             raise RpcError(-32602, "Invalid params: installed_only must be a boolean")
         if "limit" in out and (not _is_int(out["limit"]) or out["limit"] < 1 or out["limit"] > 5000):
             raise RpcError(-32602, "Invalid params: limit must be an integer 1..5000")
-
-    if tool == "gp8_save" and "force" in out and not isinstance(out["force"], bool):
-        raise RpcError(-32602, "Invalid params: force must be a boolean")
 
     if tool == "gp8_get_ui_state":
         doc = out.get("document_id")
@@ -1443,10 +1486,7 @@ def _validate_arguments(tool: str, args) -> dict:
                 else:
                     norm_edits.append(e)
             out["edits"] = norm_edits
-        try:
-            _catalog_mcp.validate_apply_edits_request_or_raise(out)
-        except _catalog_mcp.CatalogValidationError as _catalog_ce:
-            raise RpcError(-32602, "Invalid params: " + _catalog_ce.message) from None
+        _validate_catalog_ops(out)
         cmd, legacy_used = _build_apply_edits_args(out)
     # <<< GP8_CATALOG_V1 <<<
         out["_pipe_command"] = cmd
@@ -1555,6 +1595,65 @@ def _compact_apply_edits_payload(payload: dict) -> dict:
     return out
 
 
+def _duration_is_short(check: dict) -> bool:
+    if check.get("reason") in ("short", "duration_sum_short_of_theory"):
+        return True
+    actual = check.get("actual", check.get("durationSum"))
+    theory = check.get("theory", check.get("theoryDuration"))
+    if isinstance(actual, bool) or isinstance(theory, bool):
+        return False
+    try:
+        return Fraction(actual) < Fraction(theory)
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return False
+
+
+def _compute_score_lint(payload: dict) -> dict:
+    """Summarize warnings by code, counting a bar only once across tracks and voices."""
+    warnings = []
+    if not (payload.get("title") or "").strip():
+        warnings.append({"code": "empty_title", "message": "The score has no title."})
+
+    bars = payload.get("masterBars") or []
+    checks = payload.get("barDurationChecks")
+    if checks is None:
+        # Older score_summary builds serialize only the mismatching voice checks.
+        checks = (payload.get("barDurationMismatch") or {}).get("issues") or []
+    mismatches = set()
+    short_first = False
+    for check in checks:
+        if not isinstance(check, dict) or check.get("mismatch") is not True:
+            continue
+        bar = check.get("bar")
+        if _is_int(bar) and bar >= 1:
+            mismatches.add(bar)
+            if bar == 1 and _duration_is_short(check):
+                short_first = True
+    if mismatches:
+        warnings.append({"code": "bar_duration_mismatch", "count": len(mismatches),
+                         "sampleBars": sorted(mismatches)[:10]})
+
+    empty_sections = []
+    for index, mb in enumerate(bars, 1):
+        if not isinstance(mb, dict):
+            continue
+        bar = mb.get("bar", index)
+        if bar == 1 and short_first and mb.get("hasAnacrusis") is False:
+            warnings.append({"code": "anacrusis_suspected", "bar": 1,
+                             "message": "Bar 1 is short. Check whether it is a pickup bar."})
+        if index == len(bars) and mb.get("hasFermata") is True:
+            warnings.append({"code": "fermata_in_last_bar", "bar": bar,
+                             "message": "Check the fermata beat position to avoid a mid-bar playback pause."})
+        section = mb.get("section")
+        if (isinstance(section, dict) and section.get("present") is not False
+                and not any((section.get(k) or "").strip() for k in ("letter", "text"))):
+            empty_sections.append(bar)
+    if empty_sections:
+        warnings.append({"code": "empty_section_labels", "count": len(empty_sections),
+                         "sampleBars": empty_sections[:10]})
+    return {"ok": not warnings, "warningCount": len(warnings), "warnings": warnings}
+
+
 def _compact_master_bar_entry(mb: dict) -> dict:
     entry = {"bar": mb.get("bar")}
     ts = mb.get("timeSignature")
@@ -1590,7 +1689,7 @@ def _compact_score_summary_payload(payload: dict) -> dict:
         return payload
     out = {}
     for k in ("ok", "cmd", "tool", "pid", "documentId", "revision", "title", "path",
-              "globalBarCount", "staves", "counts", "tempoOk", "tempoAutomations", "sections"):
+              "globalBarCount", "staves", "counts", "tempoOk", "tempoAutomations", "sections", "lint"):
         if k in payload:
             out[k] = payload[k]
     out["compact"] = True
@@ -1787,6 +1886,90 @@ def _shape_read_bars_payload(payload: dict, fields: list[str] | None, omit_defau
     return out
 
 
+def _compact_mix(value):
+    """Project both master and per-sound effects without copying parameter arrays."""
+    if isinstance(value, list):
+        return [_compact_mix(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for key, item in value.items():
+        if key == "params" and isinstance(item, list):
+            out["paramCount"] = len(item)
+        else:
+            out[key] = _compact_mix(item)
+    return out
+
+
+def _compact_document(doc, *, tab=False):
+    out = {k: v for k, v in doc.items() if k not in ("dll", "dllVersion", "note")}
+    if isinstance(out.get("openedFilePath"), str) and out.get("saveFilePath") == out["openedFilePath"]:
+        out.pop("saveFilePath", None)
+    if tab and out.get("isDirtyOk") is True:
+        out.pop("isDirtyOk")
+    return out
+
+
+def _read_document_state(pid, args, timeout):
+    doc = args.get("document_id")
+    want_mix = bool(args.get("include_mix"))
+    want_tabs = bool(args.get("include_tabs"))
+    want_compact = bool(args.get("compact"))
+    want_mix_compact = args.get("mix_compact", want_compact and want_mix)
+    want_tabs_compact = want_compact and want_tabs
+    legacy = "doc_state" + (" " + doc if doc else "")
+    if not (want_mix or want_tabs or want_compact):
+        return live_call("pipe_call", _T.pipe_call, pid, legacy, timeout)
+
+    tokens = ["doc_state", doc or "-"]
+    if want_mix:
+        tokens.append("mix=%d" % args["track"] if "track" in args else "mix")
+        if want_mix_compact:
+            tokens.append("mix_compact")
+    if want_tabs:
+        tokens.append("tabs_compact" if want_tabs_compact else "tabs")
+    if want_compact:
+        tokens.append("compact")
+    reply = _T.pipe_call_compat(pid, " ".join(tokens), timeout, legacy)
+    if reply.get("ok") is not True:
+        return reply
+    payload = _compact_document(reply) if want_compact else dict(reply)
+    if want_mix:
+        if "mix" not in payload:
+            base = "mix_state " + (doc or "-")
+            if "track" in args:
+                base += " %d" % args["track"]
+            cmd = base
+            if want_mix_compact:
+                cmd += " compact" if "track" in args else " - compact"
+            payload["mix"] = _T.pipe_call_compat(pid, cmd, timeout, base)
+        mix = payload["mix"]
+        if not isinstance(mix, dict) or mix.get("ok") is not True:
+            error = mix.get("error") if isinstance(mix, dict) else None
+            payload.update(ok=False, error=error or "mix_state_failed")
+        elif (mix.get("documentId") and payload.get("documentId")
+              and mix["documentId"] != payload["documentId"]):
+            payload.update(ok=False, error="document_id_mismatch")
+        else:
+            if "mixRevision" in mix:
+                payload["mixRevision"] = mix["mixRevision"]
+            if want_mix_compact:
+                payload["mix"] = _compact_mix(mix)
+    if want_tabs:
+        if "tabs" not in payload:
+            cmd = "list_documents compact" if want_tabs_compact else "list_documents"
+            payload["tabs"] = _T.pipe_call_compat(pid, cmd, timeout, "list_documents")
+        tabs = payload["tabs"]
+        if not isinstance(tabs, dict) or tabs.get("ok") is not True:
+            payload["ok"] = False
+            error = tabs.get("error") if isinstance(tabs, dict) else None
+            payload.setdefault("error", error or "list_documents_failed")
+        elif want_tabs_compact and isinstance(tabs.get("documents"), list):
+            payload["tabs"] = {**tabs, "documents": [
+                _compact_document(d, tab=True) if isinstance(d, dict) else d for d in tabs["documents"]]}
+    return payload
+
+
 SCORE_TOOL_NAMES = {
     "gp8_get_score_summary", "gp8_read_bars", "gp8_get_changes", "gp8_get_cursor_state",
     "gp8_get_document_state", "gp8_version_gate", "gp8_stack_state", "gp8_apply_edits",
@@ -1829,9 +2012,18 @@ def handle_score_tool(name: str, raw_args) -> dict:
                 }
                 return live_call("_tool_content", _tool_content, payload, True)
         pid = live_call("_resolve_pid", _resolve_pid, args.get("pid"))
+        timeout = _T.DEFAULT_WRITE_TIMEOUT if name in _WRITE_TOOLS else _T.PIPE_TIMEOUT
+        legacy_cmd = None
         if name == "gp8_get_score_summary":
             doc = args.get("document_id")
             cmd = "score_summary" + ((" " + doc) if doc else "")
+            if args.get("compact") or args.get("include_lint"):
+                legacy_cmd = cmd
+                cmd = "score_summary " + (doc or "-")
+                if args.get("compact"):
+                    cmd += " compact"
+                if args.get("include_lint"):
+                    cmd += " lint"
         elif name == "gp8_read_bars":
             tids = args.get("track_ids") or []
             track_spec = "all" if not tids else ",".join(str(int(x)) for x in tids)
@@ -1848,8 +2040,7 @@ def handle_score_tool(name: str, raw_args) -> dict:
         elif name == "gp8_version_gate":
             cmd = "version_gate"
         elif name == "gp8_get_document_state":
-            did = args.get("document_id")
-            cmd = "doc_state" + ((" " + did) if did else "")
+            payload = _read_document_state(pid, args, timeout)
         elif name == "gp8_apply_edits":
             cmd = args["_pipe_command"]
         elif name == "gp8_undo":
@@ -1868,6 +2059,11 @@ def handle_score_tool(name: str, raw_args) -> dict:
             cmd = "save %s" % args["document_id"]
             if args.get("force"):
                 cmd += " force"
+            if args.get("clear_undo"):
+                cmd += " clear_undo"
+            if args.get("compact"):
+                legacy_cmd = cmd
+                cmd += " compact"
         elif name == "gp8_add_track":
             idx_tok = "-" if "index" not in args else str(int(args["index"]))
             dbc = int(args.get("default_bar_count", 4))
@@ -1880,13 +2076,19 @@ def handle_score_tool(name: str, raw_args) -> dict:
                 args["document_id"], int(args["seed_track"]), idx_tok, dbc, cb, adbc, mr, vt, anbs)
         else:
             raise RpcError(-32602, "Invalid params: unknown tool %r" % (name,))
-        timeout = _T.DEFAULT_WRITE_TIMEOUT if name in _WRITE_TOOLS else _T.PIPE_TIMEOUT
-        payload = live_call("pipe_call", _T.pipe_call, pid, cmd, timeout)
+        if name != "gp8_get_document_state":
+            payload = _T.pipe_call_compat(pid, cmd, timeout, legacy_cmd)
         payload = post_process_pipe_payload(name, payload, args, pid)
         if name == "gp8_apply_edits" and args.get("response_mode") == "compact":
             payload = _compact_apply_edits_payload(payload)
-        elif name == "gp8_get_score_summary" and args.get("compact") is True:
-            payload = _compact_score_summary_payload(payload)
+        elif name == "gp8_get_score_summary" and payload.get("ok") is True:
+            if args.get("include_lint") and "lint" not in payload:
+                payload["lint"] = _compute_score_lint(payload)
+            if args.get("compact") and payload.get("compact") is not True:
+                payload = _compact_score_summary_payload(payload)
+        elif name == "gp8_save" and args.get("compact") and payload.get("ok") is True:
+            payload = {k: v for k, v in payload.items()
+                       if k not in ("dll", "dllVersion", "note") and not k.endswith("Before")}
         elif name == "gp8_read_bars" and (args.get("fields") or args.get("omit_defaults")):
             payload = _shape_read_bars_payload(payload, args.get("fields"), bool(args.get("omit_defaults")))
         is_error = payload.get("ok") is not True

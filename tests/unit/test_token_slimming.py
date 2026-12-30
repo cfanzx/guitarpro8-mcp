@@ -417,9 +417,12 @@ class TestTokenSlimmingMcp(unittest.TestCase):
         S.apply_server_profile(toolset="full", compact_schema=True)
         resp_cf = S.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tools_cf = resp_cf["result"]["tools"]
-        self.assertEqual(len(tools_cf), 38)
-        self.assertLess(_tight_bytes(tools_cf), 25000)
-        ae = next(t for t in tools_cf if t["name"] == "gp8_apply_edits")
+        self.assertEqual(len(tools_cf), 39)
+        self.assertLess(_tight_bytes(tools_cf), 22500)
+        by_name = {t["name"]: t for t in tools_cf}
+        self.assertLess(_tight_bytes(by_name["gp8_set_stylesheet"]), 560)
+        self.assertLess(_tight_bytes(by_name["gp8_set_track_sound"]), 460)
+        ae = by_name["gp8_apply_edits"]
         self.assertEqual(len(ae["inputSchema"]["properties"]["edits"]["items"]["properties"]["op"]["enum"]), 61)
         self.assertEqual(len(ae["inputSchema"]["properties"]["structure_ops"]["items"]["properties"]["op"]["enum"]), 8)
 
@@ -430,7 +433,7 @@ class TestTokenSlimmingMcp(unittest.TestCase):
         names_cc = {t["name"] for t in tools_cc}
         self.assertEqual(len(tools_cc), 20)
         self.assertEqual(names_cc, set(SC.CORE_TOOL_NAMES))
-        self.assertLess(_tight_bytes(tools_cc), 15000)
+        self.assertLess(_tight_bytes(tools_cc), 13200)
         self.assertNotIn("gp8_list_effects", names_cc)
 
         # 3. Plan A: non-core tools remain callable via tools/call
@@ -442,7 +445,7 @@ class TestTokenSlimmingMcp(unittest.TestCase):
 
         # 4. Source TOOLS never mutated
         self.assertEqual(_tight_bytes(SC.TOOLS), full_before)
-        self.assertEqual(len(SC.TOOLS), 38)
+        self.assertEqual(len(SC.TOOLS), 39)
 
     def test_discovery_catalog_and_effects_compact_mode(self):
         # 1. gp8_list_capabilities compact vs full
@@ -454,6 +457,7 @@ class TestTokenSlimmingMcp(unittest.TestCase):
         p_lc, err2 = _parse_tool_result(r_lc)
         self.assertFalse(err1)
         self.assertFalse(err2)
+        self.assertEqual(p_lf["count"], 70)
         self.assertEqual(p_lf["count"], p_lc["count"])
         self.assertLess(_tight_bytes(p_lc), _tight_bytes(p_lf) * 0.50)
 

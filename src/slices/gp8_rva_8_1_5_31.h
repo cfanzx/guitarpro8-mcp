@@ -3,7 +3,7 @@
 // Extracted verbatim from Gp8HandM25.cpp (GP8 8.1.5.31 RVA offsets + version metadata).
 // ------------------------------------------------------------ version/limits
 
-static const char *kDllVersion = "m25-0.19.2";
+static const char *kDllVersion = "m25-0.19.3";
 static const size_t kMaxRequestFrame = 4u * 1024u * 1024u;   // 4 MiB
 static const size_t kMaxResponseFrame = 16u * 1024u * 1024u; // 16 MiB
 static const DWORD kPipeReadIdleTimeoutMs = 10000;
@@ -27,7 +27,7 @@ static const uint32_t RVA_SCORE_ID             = 0x384110; // int Score::id() co
 static const uint32_t RVA_SCORE_CURSOR         = 0x383E40; // ScoreCursor& Score::cursor()
 static const uint32_t RVA_SCORE_TRACK_AT       = 0x386510; // std::shared_ptr<Track> Score::track(uint) const (hidden sret in RDX, idx in R8D)
 static const uint32_t RVA_SCORE_CREATE_TRACK   = 0x1DEFF0; // void Score::createTrack(uint, shared_ptr<Track> const&, uint, bool, bool, bool, uint)
-static const uint32_t RVA_TRACK_SOUNDS         = 0x33D610; // const vector<Sound*>& Track::sounds() const
+static const uint32_t RVA_TRACK_SOUNDS         = 0x33D610; // const vector<shared_ptr<Sound>>& Track::sounds() const
 static const uint32_t RVA_SCORE_TRACKCOUNT     = 0x386550; // uint Score::trackCount() const
 static const uint32_t RVA_SCORE_TRACKS         = 0x386560; // const vector<shared_ptr<Track>>&
 static const uint32_t RVA_SCORE_TRACKSNAME     = 0x386570; // vector<string> Score::tracksName()
@@ -51,6 +51,17 @@ static const uint32_t RVA_BEAT_ISPLACEHOLDER   = 0x2CD330; // bool Beat::isPlace
 static const uint32_t RVA_BEAT_ISREST          = 0x2CD430; // bool Beat::isRest()
 static const uint32_t RVA_EXE_ACTIVE_CURSOR    = 0x3342A0; // ScoreCursor* active cursor getter
 
+// Single-window document operations (GuitarPro.exe 8.1.5.31, HO-20261229-003).
+static const uint32_t RVA_AMUTILS_SVC_KERNEL       = 0x11D10; // Kernel* am::utils::AMServiceLocator::kernel() (AMUtils.dll)
+static const uint32_t RVA_EXE_RESOLVE_APP_SERVICE  = 0x00DD30; // resolveService(Kernel**, shared_ptr<AppService>* out)
+static const uint32_t RVA_EXE_DOCMGR_BINDING       = 0x330510; // getDocumentsManagerBinding(AppService*)
+static const uint32_t RVA_EXE_DOCMGR_CLOSE_ONE     = 0x399D20; // closeOneDocument(binding, &doc, state, applyToAll)
+static const uint32_t RVA_EXE_MW_ACTIVATE_NEXT     = 0x3AD410; // MainWindow::activateNextDocumentView()
+static const uint32_t RVA_EXE_MW_ACTIVATE_PREV     = 0x3AD470; // MainWindow::activatePreviousDocumentView()
+static const uint32_t RVA_EXE_TABCTL_COUNT         = 0x5EB2F0; // getTabCount(tabsCtrl)
+static const uint32_t RVA_EXE_TABCTL_CURRENT       = 0x5EB300; // getCurrentIndex(tabsCtrl)
+static const uint32_t RVA_EXE_TABCTL_SET_INDEX_SYNC = 0x5EBCD0; // setCurrentIndexSynced(tabsCtrl, index)
+
 // ---- M2 write path (GPCore 8.1.5.31; see ghidra-gpcore-api.md and
 // hand\m2\ghidra-targets\decomp-fret.c). All calls happen on the Qt GUI thread.
 static const uint32_t RVA_INDEX_CTOR           = 0x315EF0; // ScoreModelIndex(ScoreModel*,int,int,int,uint,uint)
@@ -65,6 +76,8 @@ static const uint32_t RVA_SCORE_SET_STRINGED_NOTE_FRET = 0x1B9880; // Score::set
 static const uint32_t RVA_SCORE_CREATE_BEAT    = 0x1293E0; // Score::createBeat(range,RhythmValue const&)
 static const uint32_t RVA_SCORE_CREATE_BARS    = 0x1139F0; // Score::createBars(uint,uint)
 static const uint32_t RVA_SCORE_COMMANDSTACK   = 0x9B060;  // CommandStack& Score::commandStack()  (== this+0x58)
+static const uint32_t RVA_CMD_CLEAR            = 0x373D50; // void CommandStack::clear()
+static const uint32_t RVA_SCORE_CLEAR_UNDO     = 0x383C20; // void Score::clearUndoStack()
 static const uint32_t RVA_CMD_BEGIN_MACRO      = 0x373B60; // CommandStack::beginMacroCommand()
 static const uint32_t RVA_CMD_END_MACRO        = 0x373EE0; // CommandStack::endMacroCommand(bool,bool)
 static const uint32_t RVA_CMD_UNDO             = 0x3758A0; // CommandStack::undo()
@@ -193,6 +206,7 @@ static const uint32_t RVA_KEYSIG_TRANSPOSE         = 0x352630; // bool KeySignat
 static const uint32_t RVA_MASTERBAR_HASSECTION     = 0x2EE3E0; // bool MasterBar::hasSection() const
 static const uint32_t RVA_MASTERBAR_SECTION        = 0x2EE9E0; // Section const& MasterBar::section() const
 static const uint32_t RVA_MASTERBAR_HASANACRUSIS   = 0x2EE080; // bool MasterBar::hasAnacrusis() const
+static const uint32_t RVA_MASTERBAR_HASFERMATA     = 0x2EE3A0; // bool MasterBar::hasFermata() const
 static const uint32_t RVA_MASTERBAR_HASFREETIME    = 0x2EE3B0; // bool MasterBar::hasFreeTime() const
 static const uint32_t RVA_SCORE_CURSOR_SELECTIONRANGE = 0x38D000; // ScoreModelRange const& ScoreCursor::selectionRange() const
 static const uint32_t RVA_RANGE_BASE               = 0x31E6C0; // ScoreModelIndex const& ScoreModelRange::baseModelIndex() const
@@ -359,6 +373,7 @@ static const uint32_t RVA_SCORE_SET_BASSATTACK_PATTERN      = 0x1524E0; // (rang
 static const uint32_t RVA_BEAT_GRACETYPE                    = 0x2CC710; // GraceType Beat::graceType() const (0=None,1=OnBeat,2=BeforeBeat)
 static const uint32_t RVA_BEAT_ISGRACED                     = 0x2CD1E0; // bool Beat::isGraced() const
 static const uint32_t RVA_BEAT_GRACEBEATCOUNT               = 0x2CC410; // uint Beat::graceBeatCount() const
+static const uint32_t RVA_SCORE_SET_ANACRUSIS               = 0x190670; // void Score::setAnacrusis(bool)
 static const uint32_t RVA_SCORE_SET_MASTERBAR_SECTION        = 0x1898E0; // setMasterBarSection(index,checked,Section const&,merge)
 static const uint32_t RVA_NOTE_BUILDMODELINDEX               = 0x3034C0; // Note::buildModelIndex(ScoreModelIndex&) const
 static const uint32_t RVA_SCORE_SET_BEAT_GRACENOTES         = 0x13A260; // setBeatGraceNotes(range,bool,GraceType)
@@ -425,6 +440,25 @@ static const uint32_t CURSOR_IMPL_DYNAMIC_OFF = 0x60;
 static const uint32_t CURSOR_IMPL_OTTAVIA_OFF = 0x64;
 static const uint32_t CURSOR_IMPL_SOUND_OFF = 0x68;
 
+// ---- Live Score stylesheet (HO-20261229-003, section 3 and Addendum A)
+// GPCore.dll: setters take optional<Enum> const&, getters return effective native enums.
+static const uint32_t RVA_SCORE_NEW_STYLESHEET               = 0x3848E0; // shared_ptr<Stylesheet> const& Score::newStylesheet() const
+static const uint32_t RVA_SCORE_UPDATE_TRANSPOSITION_PITCHES = 0x386B00;
+static const uint32_t RVA_STYLE_SET_HEADER_DIAG_VIS          = 0x4E6200;
+static const uint32_t RVA_STYLE_GET_HEADER_DIAG_VIS          = 0x4E3550;
+static const uint32_t RVA_STYLE_SET_SCORE_DIAG_VIS           = 0x4E64F0;
+static const uint32_t RVA_STYLE_GET_SCORE_DIAG_VIS           = 0x4E3BB0;
+static const uint32_t RVA_STYLE_SET_HEADER_CHORD_NAME        = 0x4E6140;
+static const uint32_t RVA_STYLE_GET_HEADER_CHORD_NAME        = 0x4E3410;
+static const uint32_t RVA_STYLE_SET_SCORE_CHORD_NAME         = 0x4E6430;
+static const uint32_t RVA_STYLE_GET_SCORE_CHORD_NAME         = 0x4E3A70;
+static const uint32_t RVA_STYLE_SET_HIDE_EMPTY_STAVES        = 0x4E7450;
+static const uint32_t RVA_STYLE_GET_HIDE_EMPTY_STAVES        = 0x4E9470;
+// GuitarPro.exe
+static const uint32_t RVA_EXE_EMIT_STYLESHEET_CHANGED        = 0x4EA7B0; // (Score*, sender, event slot)
+static const uint32_t RVA_EXE_IDOC_SAVE                      = 0x3D3580; // bool IDocument::save(SavePermissionOption)
+static const uint32_t RVA_EXE_IDOC_SET_DIRTY                 = 0x3D4270; // (IDocument*, bool)
+
 // ---- Batch 1 Step 1: A-class UI switches / views / playbackState / zoom / transport
 // RVAs verified against GPCore.dll / GPRSE.dll / GuitarPro.exe 8.1.5.31 exports & gap-b-notes.md.
 static const uint32_t RVA_SCORE_VIEWS                = 0x386B50; // ScoreViewCollection& Score::views()
@@ -487,6 +521,17 @@ static const uint32_t RVA_SOUND_COPY_CTOR            = 0x3A1D00; // Sound::Sound
 static const uint32_t RVA_SOUND_DTOR                 = 0x3A1F70; // Sound::~Sound()
 static const uint32_t RVA_SOUND_MUTABLE_RSE          = 0x3A2970; // RSESound& Sound::mutableRseSound()
 static const uint32_t RVA_SOUND_RSE                  = 0x3A2BD0; // RSESound const& Sound::rseSound() const
+static const uint32_t RVA_SOUND_NAME                 = 0x3A2980; // string const& Sound::name() const
+static const uint32_t RVA_SOUND_LABEL                = 0x3A2940; // string const& Sound::label() const
+static const uint32_t RVA_MASTERTRACK_MASTERING      = 0x2F70C0; // Mastering& MasterTrack::mastering()
+static const uint32_t RVA_RSESOUND_EFFECTCHAIN       = 0x3A15C0; // EffectChain const& RSESound::effectChain() const
+static const uint32_t RVA_MASTERING_EFFECT           = 0x39FA70; // Effect* Mastering::effect(Stage) const
+static const uint32_t RVA_EFFECTCHAIN_EFFECT         = 0x4FD290; // Effect* EffectChain::effect(uint) const
+static const uint32_t RVA_EFFECT_ISBYPASS            = 0x39C9D0; // bool Effect::isBypass() const
+static const uint32_t RVA_EFFECT_ID                  = 0x39C9C0; // string const& Effect::id() const
+static const uint32_t RVA_EFFECTCHAIN_COUNT          = 0x4FD2C0; // uint EffectChain::effectCount() const
+static const uint32_t RVA_EFFECT_PARAMCOUNT          = 0x39CA40; // uint Effect::parameterCount() const
+static const uint32_t RVA_EFFECT_PARAMS              = 0x39CA60; // vector<float> const& Effect::parameters() const
 static const uint32_t RVA_SOUND_SET_NAME             = 0x3A2C20; // void Sound::setName(string const&)
 static const uint32_t RVA_SOUND_SET_LABEL            = 0x3A2BF0; // void Sound::setLabel(string const&)
 static const uint32_t RVA_RSESOUND_SET_PATCH         = 0x3A1890; // void RSESound::setSoundbankPatch(shared_ptr<SoundbankPatch const> const&)

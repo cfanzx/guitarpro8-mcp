@@ -8,13 +8,14 @@ diagnostic tools (status/ping/list_windows/dump_tree/dump_actions).
 """
 from __future__ import annotations
 
+import inspect
 import os
 
 import gp8_transport as _T
 from gp8_transport import (RpcError, PipeFailure, live_call, _tool_content,
                            pipe_failure_result, post_process_pipe_payload, _resolve_pid)
-from gp8_tool_schemas import _ALLOWED_ARGS, _WRITE_TOOLS
-from gp8_handlers_score import _validate_arguments
+from gp8_tool_schemas import _ALLOWED_ARGS, _STYLESHEET_FIELDS, _WRITE_TOOLS
+from gp8_handlers_score import _no_whitespace, _validate_arguments
 
 
 
@@ -30,7 +31,8 @@ def _automation_guard(pid: int, doc: str, track=-1, master=False):
         return {"status": "unknown", "types": [], "reason": reason}
 
     try:
-        ds = live_call("pipe_call", _T.pipe_call, pid, "doc_state %s" % doc, _T.PIPE_TIMEOUT)
+        command = "doc_state %s" % doc
+        ds = _T.pipe_call_compat(pid, command + " lite", _T.PIPE_TIMEOUT, command)
     except Exception as e:
         return _unknown("doc_state_failed: %r" % (e,))
     if not isinstance(ds, dict) or ds.get("ok") is not True:
@@ -96,13 +98,35 @@ def tool_gp8_status(args: dict) -> dict:
         "pipe_listening": False,
         "ping": None,
     }
+    inspect_process = _T.live_function("inspect_guitarpro_process", getattr(_T, "inspect_guitarpro_process", None))
+    # Older inspector callbacks accept only pid. Check once, outside the PID loop.
+    try:
+        accepts_listening = "listening" in inspect.signature(inspect_process).parameters
+    except (TypeError, ValueError):
+        accepts_listening = False
+    zombie_pids = []
     for pid in pids:
         listening = live_call("pipe_listening", _T.pipe_listening, pid)
-        out["guitarpro_processes"].append({
+        entry = {
             "pid": pid,
             "pipe": _T.pipe_name(pid),
             "pipe_listening": listening,
-        })
+        }
+        try:
+            if accepts_listening:
+                info = inspect_process(pid, listening=listening)
+            else:
+                info = inspect_process(pid) if inspect_process else {}
+        except OSError as exc:
+            entry["inspection_error"] = str(exc)
+        else:
+            if isinstance(info, dict):
+                for key in ("has_visible_window", "window_title", "responding", "uptime_sec", "likely_zombie"):
+                    if key in info:
+                        entry[key] = info[key]
+        if entry.get("likely_zombie") is True and not listening:
+            zombie_pids.append(str(pid))
+        out["guitarpro_processes"].append(entry)
     if not pids:
         out["message"] = "No GuitarPro.exe process is running."
     elif len(pids) == 1:
@@ -124,16 +148,36 @@ def tool_gp8_status(args: dict) -> dict:
             "Multiple GuitarPro.exe processes are running; pass pid explicitly. "
             "Use gp8_status with pid to inspect one."
         )
+    if zombie_pids:
+        out["message"] = (
+            "Possible windowless zombie GuitarPro.exe (PID %s) with no listening pipe. "
+            "Check manually before cleanup. No process was terminated." % ", ".join(zombie_pids)
+        )
+        if len(pids) > 1:
+            out["message"] += " Pass pid explicitly to select a process."
     return out
 
 
 MIX_UI_TOOL_NAMES = {
     "gp8_status", "gp8_ping", "gp8_list_windows", "gp8_dump_actions", "gp8_dump_tree",
     "gp8_get_ui_state", "gp8_set_track_visibility", "gp8_set_track_playback_state",
-    "gp8_transport_control", "gp8_set_view_zoom", "gp8_channelstrip_parameter",
+    "gp8_transport_control", "gp8_set_view_zoom", "gp8_set_stylesheet", "gp8_channelstrip_parameter",
     "gp8_effect_parameter", "gp8_master_volume_pan", "gp8_effect_bypass", "gp8_set_track_meta",
     "gp8_list_soundbanks", "gp8_set_track_sound", "gp8_export_wav",
 }
+
+
+def _validate_stylesheet(args: dict) -> None:
+    doc = args.get("document_id")
+    if not isinstance(doc, str) or not _no_whitespace(doc) or "\x00" in doc:
+        raise RpcError(-32602, "Invalid params: document_id must be a non-empty token")
+    if "pid" in args and args["pid"] is None:
+        raise RpcError(-32602, "Invalid params: pid must be a positive integer")
+    if _STYLESHEET_FIELDS.keys().isdisjoint(args):
+        raise RpcError(-32602, "Invalid params: at least one stylesheet field is required")
+    for field, values in _STYLESHEET_FIELDS.items():
+        if field in args and args[field] not in values:
+            raise RpcError(-32602, "Invalid params: %s must be one of %s" % (field, ", ".join(values)))
 
 
 def handle_mix_ui_tool(name: str, raw_args) -> dict:
@@ -147,6 +191,8 @@ def handle_mix_ui_tool(name: str, raw_args) -> dict:
         if name not in _ALLOWED_ARGS:
             raise RpcError(-32602, "Invalid params: unknown tool %r" % (name,))
         args = live_call("_validate_arguments", _validate_arguments, name, raw_args)
+        if name == "gp8_set_stylesheet":
+            _validate_stylesheet(args)
         pid = live_call("_resolve_pid", _resolve_pid, args.get("pid"))
         if name == "gp8_ping":
             cmd = "ping"
@@ -159,6 +205,9 @@ def handle_mix_ui_tool(name: str, raw_args) -> dict:
         elif name == "gp8_get_ui_state":
             did = args.get("document_id")
             cmd = "ui_state" + ((" " + did) if did else "")
+        elif name == "gp8_set_stylesheet":
+            cmd = "set_stylesheet %s %s %s %s %s %s" % (
+                args["document_id"], *(args.get(field, "-") for field in _STYLESHEET_FIELDS))
         elif name == "gp8_set_track_visibility":
             scope = args.get("scope", "active_view")
             cmd = "set_track_visibility %s %d %d %s" % (
@@ -315,8 +364,15 @@ def handle_mix_ui_tool(name: str, raw_args) -> dict:
         else:
             raise RpcError(-32602, "Invalid params: unknown tool %r" % (name,))
         timeout = max(180.0, float(args.get("max_seconds", 300))) if name == "gp8_export_wav" else (_T.DEFAULT_WRITE_TIMEOUT if name in _WRITE_TOOLS else _T.PIPE_TIMEOUT)
-        payload = live_call("pipe_call", _T.pipe_call, pid, cmd, timeout)
+        compact_style = name == "gp8_set_stylesheet" and args.get("compact")
+        if compact_style:
+            payload = _T.pipe_call_compat(pid, cmd + " compact", timeout, cmd)
+        else:
+            payload = live_call("pipe_call", _T.pipe_call, pid, cmd, timeout)
         payload = post_process_pipe_payload(name, payload, args, pid)
+        if compact_style and payload.get("ok") is True:
+            payload.pop("before", None)
+            payload.pop("isDirtyBefore", None)
         is_error = payload.get("ok") is not True
         return live_call("_tool_content", _tool_content, payload, is_error)
     except PipeFailure as e:

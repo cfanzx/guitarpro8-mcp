@@ -211,11 +211,11 @@ class ServerEffectsToolTests(unittest.TestCase):
             self.assertTrue(ann.get("readOnlyHint"), name)
             self.assertFalse(ann.get("destructiveHint", True), name)
 
-    def test_tool_count_38(self):
-        self.assertEqual(len(self.srv.TOOLS), 38)
+    def test_tool_count_39(self):
+        self.assertEqual(len(self.srv.TOOLS), 39)
 
     def test_server_version_024(self):
-        self.assertEqual(self.srv.SERVER_VERSION, "0.24.2")
+        self.assertEqual(self.srv.SERVER_VERSION, "0.24.3")
 
     def test_dispatch_list_effects(self):
         res = self.srv.tool_call("gp8_list_effects", {"category": "Reverb"})

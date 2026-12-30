@@ -2,21 +2,22 @@
  "schema_version": "1.0",
  "catalog_version": "1.14.0",
  "name": "gp8-m25-capability-catalog",
- "generated": "2026-12-25",
+ "generated": "2026-12-30",
  "baseline": {
   "mcp_server": "hand/m25/mcp/gp8_mcp_server.py",
-  "mcp_server_version": "0.24.2",
+  "mcp_server_version": "0.24.3",
   "mcp_server_sha256": "256b6db30f26b8f7e8f9d5903ae3bf92dfbdac52a1c6cb6304c167976d91d12f",
-  "dll_version": "m25-0.19.2",
+  "dll_version": "m25-0.19.3",
   "dll_abi": "0x00041000",
-  "dll_sha256": "2B9C1B4FE7D00F7B7C620A52EB9E526E7B81268CD0EA70779E1A1F0115086504",
+  "dll_sha256": "D6BB23158E801F1D28C4C41456DDF570A26246E95C8BE6454D97DA6E2881AA5D",
   "report": "hand/m25/slimming-step3-regression-report.md",
   "op_contract_source": "server 0.9.0/0.10.0/0.10.1/0.10.2 op maps identical; parity tests in test_catalog.py passed against 0.10.2",
-  "note": "v0.24.0 / m25-0.19.0: Track A (P0-1..P0-6 batch/chord/slide/drum/dead+undo_remaining/scope fixes), Track B (all 12 planned techniques promoted to implemented; 69 implemented / 0 planned, 61 edit + 8 struct ops), Track C (3 new tools: gp8_list_soundbanks, gp8_set_track_sound, gp8_export_wav; 38 tools total). Baseline synced to server 0.24.0 + release DLL m25-0.19.0.",
+  "note": "Wave 3: 39 MCP tools, 70 implemented capabilities (61 edit ops, 8 structure ops, 1 standalone stylesheet write). Read settings via gp8_get_ui_state. The stylesheet write requires a DLL that supports set_stylesheet.",
   "workflow_quirks": [
-   "gp8_save: residual Save Error modal on disk write failure, role bit checks and UI auto-backup not verified.",
+   "gp8_save: clear_undo and compact default to false. After clear_undo=true, check undoCleared, undoCountAfter, redoCountAfter, undoRemainingAfter and isDirtyAfterClear. Only full results include undoCountBefore and redoCountBefore. Disk write failure may still show a Save Error modal. Role bit checks and UI auto-backup are unverified.",
+   "gp8_get_document_state: compact=true compacts requested tabs and mix. Explicit mix_compact=false keeps effect params. Both track and mix_compact=true require include_mix=true.",
    "gp8_attach: retries transient pipe/pipe_missing up to ~6s after discard reopen; multi-GP8 branch not dynamically reachable with QtSingleApplication forwarding.",
-   "gp8_reopen: only managed instances opened by this MCP; discard_unsaved requires strict boolean true + explicit document_id. Pre-close fail-closed codes: doc_state_unavailable, dirty_state_unknown, unsaved_changes, active_document_mismatch (none call stop-m25.ps1). gp8_open returns path (compat) + sourcePath + workingCopyPath + savePath.",
+   "gp8_reopen: only managed tabs opened by this MCP. Both same_window reload and close_only require discard_unsaved=true and explicit document_id to discard edits. Pre-close failures include doc_state_unavailable, dirty_state_unknown, unsaved_changes and active_document_mismatch. gp8_open returns path (compat) + sourcePath + workingCopyPath + savePath.",
    "Slimming step 1 safety: allow_automation/bypass/force/discard_unsaved/allow_launch accept only real JSON booleans; strings like 'false' are rejected with -32602 and zero writes. Mix automation guard returns automation_state_unknown (writes:0) when doc_state, opened path or GPIF read fails, instead of assuming no automation.",
    "Slimming step 1 get_changes: bar_field_changed now reports repeatStart/repeatEnd/repeatCount/alternateEndingMask/directions; track_field_changed reports lyrics (ok/dispatched/lines text+offset+offsetBar); note_field_changed reports accentFlags/antiAccent; unsupportedFields removed chords/accents/repeats. request_id undo now refuses with undo_revision_mismatch when the recorded revisionAfter differs from the current revision; this revision check runs BEFORE the undo_conflict stack-depth check, so write A (request_id) -> write B -> gp8_undo request_id=A returns undo_revision_mismatch and leaves B intact.",
    "B-002 MIDI write implemented with port range 0..3 (port 4/5 crashed GP8; >3 returns invalid_midi); GP8 8.1.5.31 loader force quirk gpif_force=true/runtime_force=false; Secondary CursorState positive blocked (no selection hook).",
@@ -38,11 +39,21 @@
   ]
  },
  "conventions": {
-  "id": "与 gp8_apply_edits 的 op 同名；planned 条目是未来技巧 id。",
+  "id": "capabilities 条目与 gp8_apply_edits 的 op 同名。独立工具通过 workflow_tools 中显式标为 implemented 的条目加入 MCP 能力目录。",
   "args_shape": "edits[] / structure_ops[] 的单个对象。verify_args(capability_id,args) 接受带 op 的条目；op 可省略（按能力隐式补全），若给出必须等于绑定 op。",
   "track_types": "guitar/bass/piano/vocal/other_pitched 归为有音高（DLL InstrumentSet::isPitched）；drum 为打击（isPercussionKit）；any 表示不限制。",
   "readback_paths": "notes[]./beats[]./bars[]. 指 gp8_read_bars 返回的对应字段；summary./score. 指 gp8_get_score_summary 汇总；具体数组层级以实际返回为准。",
   "ssot": "implemented=true 的能力必须绑定已注册 op、至少 1 条单元测试和 1 个示例；planned 条目不可执行（verify_args 返回 not_implemented），也不进入 MCP 工具 schema 的 op 枚举。",
+  "structure_op_extensions": {
+   "set_anacrusis": {
+    "description": "Set the score pickup flag. Read back masterBars[0].hasAnacrusis.",
+    "pipe_token": "setanacrusis",
+    "properties": {
+     "enabled": {"type": "boolean"}
+    },
+    "required": ["enabled"]
+   }
+  },
   "test_only_ops": "seh/seh_after_end/sleep 是测试 DLL 专用触发器，故意不注册；集成层白名单默认拒绝它们（测试服务可设 GP8_MCP_ALLOW_TEST_OPS=1 放行）。",
   "baseline": "能力契约与参数范围以 baseline 中的 MCP server 版本/哈希为准；server 或 DLL 变更后必须重跑 check_catalog.py 并更新本注册表。"
  },
@@ -86,6 +97,11 @@
    "id": "context",
    "title": "全局上下文（planned）",
    "description": "tempo/timeSignature/keySignature 写入，仅占位，未实现。"
+  },
+  {
+   "id": "ui",
+   "title": "界面与视图",
+   "description": "乐谱视图和样式设置。"
   }
  ],
  "capabilities": [
@@ -10782,25 +10798,25 @@
    "id": "save",
    "mcp_tool": "gp8_save",
    "title": "True Save",
-   "description": "Fail-closed preflight + IDocument::save(0) at GuitarPro RVA 0x3D3580; verifies isDirty/paths; never uses saveToFile."
+   "description": "After preflight, call IDocument::save(0) at GuitarPro.exe RVA 0x3D3580 and verify isDirty and binding paths. Never use saveToFile. With clear_undo=true, clear undo and redo history via Score::clearUndoStack at GPCore.dll RVA 0x383C20 only when effective && !isDirtyAfter && macroDepth==0. Optional compact=true omits before-state fields, DLL metadata and note."
   },
   {
    "id": "attach",
    "mcp_tool": "gp8_attach",
-   "title": "Read-only Attach",
-   "description": "Read-only process/pipe/F17/version/doc identity check; never-modifies docs/never kills GP8; retries transient pipe after reopen."
+   "title": "Attach to a document",
+   "description": "Check process, pipe, F17 and document identity. Read-only by default. Use activate=true with document_id to switch tabs."
   },
   {
    "id": "open",
    "mcp_tool": "gp8_open",
    "title": "Open isolated copy",
-   "description": "Requires no running GP8; canonical .gp path; start-m25 isolated copy + inject + verify; never kills existing GP8."
+   "description": "Open and verify an isolated copy of an existing .gp file. Requires no running GP8 by default. Use new_tab=true to reuse an injected instance."
   },
   {
    "id": "reopen",
    "mcp_tool": "gp8_reopen",
-   "title": "Reopen managed instance",
-   "description": "Managed-session only; dirty guard/document_id; replaces old documentId; clean-close/restart/rev3 verification."
+   "title": "Reload or close a managed tab",
+   "description": "Check document identity and unsaved changes before closing. same_window=true (default) prefers closeOneDocument at GuitarPro.exe RVA 0x399D20 and a single-window reload without restarting GP8. Verify the new documentId and rev3 on reload. close_only defaults to false. When true, it requires same_window=true and closes just the managed tab without reopening."
   },
   {
    "id": "set_track_meta",
@@ -10836,7 +10852,7 @@
    "id": "get_ui_state",
    "mcp_tool": "gp8_get_ui_state",
    "title": "Get UI state (read-only)",
-   "description": "Read-only ScoreViewCollection views (index, non-contiguous .gpsv id, is_active via 0x3DE580, per-track visible via 0x3D61B0/0x3E1790; never uses isTrackVisibleInMultiTrack), per-track playbackState (0=Default/1=Solo/2=Mute), zoom/zoom_policy/layout, read-only GPDocumentPreferences focus_factor, and GPRSE ConductorController transport state."
+   "description": "Read-only ScoreViewCollection views (index, non-contiguous .gpsv id, is_active via 0x3DE580, per-track visible via 0x3D61B0/0x3E1790; never uses isTrackVisibleInMultiTrack), per-track playbackState (0=Default/1=Solo/2=Mute), zoom/zoom_policy/layout, stylesheet settings, read-only GPDocumentPreferences focus_factor, and GPRSE ConductorController transport state."
   },
   {
    "id": "set_track_visibility",
@@ -10861,6 +10877,50 @@
    "mcp_tool": "gp8_set_view_zoom",
    "title": "Set view zoom / zoom policy",
    "description": "ScoreViewCollection::setZoom 0x3E0450 / setZoomPolicy 0x3E04C0; undoable=false, persists_on_save=true (score.gpif:<ScoreZoom>/<ScoreZoomPolicy>), rev3_changed=false; layout & focus_factor remain read-only."
+  },
+  {
+   "id": "set_stylesheet",
+   "mcp_tool": "gp8_set_stylesheet",
+   "category": "ui",
+   "title": "Set score stylesheet",
+   "summary": "Use gp8_set_stylesheet to set chord diagrams, chord names and empty-staff visibility. Read via gp8_get_ui_state.",
+   "description": "Set one or more score stylesheet fields. Omit to keep a value, or use clear to remove its override. Read back via gp8_get_ui_state.",
+   "implemented": true,
+   "status": "implemented",
+   "executable": true,
+   "target_level": "score",
+   "version": "1.14.0",
+   "requires_existing_beat": false,
+   "applicable_track_types": ["any"],
+   "binding": {"mcp_tool": "gp8_set_stylesheet", "pipe_token": "set_stylesheet"},
+   "clear_mode": {"kind": "self", "how": "Pass clear to remove a field override. Omitted fields stay unchanged."},
+   "param_constraints": [
+    {"kind": "at_least_one", "fields": ["header_diagrams", "score_diagrams", "header_chord_names", "score_chord_names", "hide_empty_staves"]}
+   ],
+   "params": [
+    {"name": "document_id", "type": "string", "required": true, "pattern": "^[^\\s\\x00]+$", "description": "Active documentId."},
+    {"name": "pid", "type": "integer", "required": false, "minimum": 1, "description": "GuitarPro.exe process ID."},
+    {"name": "header_diagrams", "type": "string", "required": false, "enum": ["visible", "hidden", "gone", "clear"], "description": "Header diagram visibility."},
+    {"name": "score_diagrams", "type": "string", "required": false, "enum": ["visible", "hidden", "gone", "clear"], "description": "In-score diagram visibility."},
+    {"name": "header_chord_names", "type": "string", "required": false, "enum": ["visible", "hidden", "auto", "clear"], "description": "Chord names above header diagrams."},
+    {"name": "score_chord_names", "type": "string", "required": false, "enum": ["visible", "hidden", "auto", "clear"], "description": "Chord names above in-score diagrams."},
+    {"name": "hide_empty_staves", "type": "string", "required": false, "enum": ["after_first_system", "all_systems", "never", "clear"], "description": "Policy for hiding empty staves."},
+    {"name": "compact", "type": "boolean", "required": false, "default": false, "description": "Omit before and isDirtyBefore from the result."}
+   ],
+   "readback_fields": ["stylesheet.headerDiagrams", "stylesheet.scoreDiagrams", "stylesheet.headerChordNames", "stylesheet.scoreChordNames", "stylesheet.hideEmptyStaves"],
+   "response_fields": ["changed", "before", "after", "isDirtyBefore", "isDirtyAfter", "notified"],
+   "known_quirks": ["No CommandStack undo. Getters report effective values, so clearing an override can leave the value unchanged."],
+   "source_rva": ["0x3848E0", "0x386B00", "0x4E6200", "0x4E3550", "0x4E64F0", "0x4E3BB0", "0x4E6140", "0x4E3410", "0x4E6430", "0x4E3A70", "0x4E7450", "0x4E9470", "0x4EA7B0"],
+   "references": [
+    "HO-20261229-003 §3 + Addendum A (GP8 8.1.5.31 x64)",
+    "GPCore.dll Score::newStylesheet 0x3848E0, Score::updateTranspositionPitches 0x386B00. Setter/getter pairs in pipe order: header diagrams 0x4E6200/0x4E3550, score diagrams 0x4E64F0/0x4E3BB0, header chord names 0x4E6140/0x4E3410, score chord names 0x4E6430/0x4E3A70, hide empty staves 0x4E7450/0x4E9470.",
+    "GuitarPro.exe emitStyleSheetChanged 0x4EA7B0 queues evt::StyleSheetChanged for redraw, cache invalidation and isDirtyChanged."
+   ],
+   "examples": [
+    {"title": "Hide header diagrams", "args": {"document_id": "d1", "header_diagrams": "hidden"}, "expect": {"ok": true}},
+    {"title": "Clear a chord name override and keep empty staves", "args": {"document_id": "d1", "score_chord_names": "clear", "hide_empty_staves": "never", "compact": true}, "expect": {"ok": true}}
+   ],
+   "tests": [{"file": "test_catalog.py", "name": "test_stylesheet_contract", "kind": "unit"}]
   },
   {
    "id": "add_track",

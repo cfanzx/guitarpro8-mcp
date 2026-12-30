@@ -505,6 +505,8 @@ static std::string getUiStateJson(const std::string &arg)
 
     bool dirtyOk = false;
     bool isDirty = readDocDirtyFlag(ci, dirtyOk);
+    StylesheetSnap stylesheet;
+    readStylesheetState(gb, ci.score, stylesheet);
     std::shared_ptr<Snapshot> snap = makeSnapshot();
 
     uintptr_t svc = 0;
@@ -610,6 +612,7 @@ static std::string getUiStateJson(const std::string &arg)
     if (snap && snap->ok) appendJsonString(o, snap->revision); else o += "null";
     o += ",\"isDirty\":"; o += isDirty ? "true" : "false";
     o += ",\"isDirtyOk\":"; o += dirtyOk ? "true" : "false";
+    o += ",\"stylesheet\":"; appendStylesheetJson(o, stylesheet);
     o += ",\"view_count\":" + std::to_string(vCount);
     o += ",\"active_view_index\":" + std::to_string(activeIdx);
     o += ",\"active_view_id\":" + std::to_string(activeId);

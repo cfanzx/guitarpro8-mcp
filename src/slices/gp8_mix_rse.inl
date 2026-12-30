@@ -161,9 +161,359 @@ static std::string setTrackMetaJson(const std::string &arg)
     return o;
 }
 
+// Track::sounds() contains MSVC shared_ptr pairs (_Ptr, _Rep), never Sound* slots.
+// A validated count is available even for an empty vector or an out-of-range index.
+static bool readTrackSoundPtr(uintptr_t gb, uintptr_t trackPtr, unsigned sound, uintptr_t &sndOut,
+                              size_t *countOut = nullptr) noexcept
+{
+    sndOut = 0;
+    if (countOut) *countOut = SIZE_MAX;
+    uintptr_t vec = 0;
+    VecRaw v;
+    if (gb < 0x10000 || trackPtr < 0x10000 ||
+        !safeCallPtr(gb + RVA_TRACK_SOUNDS, (const void *)trackPtr, vec) ||
+        !readVecRaw(vec, v) || (v.end - v.begin) % 16 != 0 || vecCount16(v) > 256)
+        return false;
+    size_t count = vecCount16(v);
+    if (countOut) *countOut = count;
+    uintptr_t raw = 0;
+    if (sound >= count || !readSharedPtrRaw(v.begin, sound, raw) || raw < 0x10000)
+        return false;
+    sndOut = raw;
+    return true;
+}
+
+static bool readMixString(uintptr_t fn, uintptr_t obj, std::string &out)
+{
+    uintptr_t ref = 0;
+    return obj >= 0x10000 && safeCallPtr(fn, (const void *)obj, ref) && readMsvcString(ref, out);
+}
+
+static bool readSoundPatchId(uintptr_t gb, uintptr_t snd, std::string &id)
+{
+    id.clear();
+    uintptr_t rse = 0, ref = 0, patch = 0;
+    if (snd < 0x10000 || !safeCallPtr(gb + RVA_SOUND_RSE, (const void *)snd, rse) || rse < 0x10000 ||
+        !safeCallPtr(gb + RVA_RSESOUND_PATCH, (const void *)rse, ref) || !readU64(ref, patch))
+        return false;
+    // An empty shared_ptr is valid for a sound with no soundbank patch.
+    return !patch || readMixString(gb + RVA_SBPATCH_ID, patch, id);
+}
+
+struct MixEffects {
+    uintptr_t object = 0;
+    uint32_t count = 0;
+    bool master = false;
+    uintptr_t stages[4] = {}; // Mastering::Stage 0..3, borrowed on the GUI thread
+};
+
+static bool readMasterEffects(uintptr_t gb, uintptr_t score, MixEffects &effects)
+{
+    // Borrow the ScoreModel reference, avoiding a shared_ptr return by value.
+    uintptr_t mt = 0;
+    effects.master = true;
+    effects.count = 0;
+    if (!readMasterTrackPtr(gb, score, mt) ||
+        !safeCallPtr(gb + RVA_MASTERTRACK_MASTERING, (const void *)mt, effects.object) ||
+        effects.object < 0x10000) return false;
+
+    // In 8.1.5.31 Mastering::effectCount() is the fixed capacity. A vacant
+    // stage is legitimate. Never convert a failed read into an empty slot.
+    for (uint32_t i = 0; i < _countof(effects.stages); ++i) {
+        uintptr_t &stage = effects.stages[i];
+        if (!safeCallPtrU32(gb + RVA_MASTERING_EFFECT, (const void *)effects.object, i, stage))
+            return false;
+        if (!stage) continue;
+        if (stage < 0x10000) return false;
+        ++effects.count;
+    }
+    return true;
+}
+
+static bool readSoundEffects(uintptr_t gb, uintptr_t snd, MixEffects &effects)
+{
+    uintptr_t rse = 0;
+    effects.master = false;
+    return safeCallPtr(gb + RVA_SOUND_RSE, (const void *)snd, rse) && rse >= 0x10000 &&
+           safeCallPtr(gb + RVA_RSESOUND_EFFECTCHAIN, (const void *)rse, effects.object) && effects.object >= 0x10000 &&
+           safeCallU32(gb + RVA_EFFECTCHAIN_COUNT, (const void *)effects.object, effects.count) &&
+           effects.count <= 4096;
+}
+
+static bool readMixEffect(uintptr_t gb, const MixEffects &effects, unsigned effect,
+                          bool &bypass, std::string &id, uintptr_t &eff)
+{
+    if (effects.master) {
+        if (effect >= _countof(effects.stages)) return false;
+        eff = effects.stages[effect];
+    } else if (effect >= effects.count ||
+               !safeCallPtrU32(gb + RVA_EFFECTCHAIN_EFFECT, (const void *)effects.object, effect, eff)) {
+        return false;
+    }
+    return eff >= 0x10000 && safeCallBool(gb + RVA_EFFECT_ISBYPASS, (const void *)eff, bypass) &&
+           readMixString(gb + RVA_EFFECT_ID, eff, id);
+}
+
 static bool getEffectState(uintptr_t gb, uintptr_t score, bool master, uintptr_t trackPtr,
                            unsigned sound, unsigned effect, bool &bypass, std::string &id,
-                           uintptr_t *effOut);
+                           uintptr_t *effOut = nullptr)
+{
+    MixEffects effects;
+    uintptr_t snd = 0, eff = 0;
+    if (master) {
+        if (!readMasterEffects(gb, score, effects)) return false;
+    } else if (!readTrackSoundPtr(gb, trackPtr, sound, snd) || !readSoundEffects(gb, snd, effects)) {
+        return false;
+    }
+    if (!readMixEffect(gb, effects, effect, bypass, id, eff)) return false;
+    if (effOut) *effOut = eff;
+    return true;
+}
+
+// Effect::id() is the only live identifier. Resolve display names from the
+// existing catalog beside the DLL, once on the pipe thread before GUI dispatch.
+// A standalone DLL or an unknown ID yields name:null and never changes mix1.
+static const std::unordered_map<std::string, std::string> &mixEffectNames()
+{
+    static const auto names = [] {
+        std::unordered_map<std::string, std::string> result;
+        HMODULE self = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&mixEffectNames), &self)) return result;
+        wchar_t path[2048];
+        const DWORD n = GetModuleFileNameW(self, path, _countof(path));
+        if (!n || n >= _countof(path)) return result;
+        const auto dir = QFileInfo(QString::fromWCharArray(path, (int)n)).absolutePath();
+        QFile file(dir + QStringLiteral("/catalog/amoverloud-effects-catalog.json"));
+        if (!file.open(QIODevice::ReadOnly) || file.size() > 4 * 1024 * 1024) return result;
+        const auto root = QJsonDocument::fromJson(file.readAll()).object();
+        const auto effects = root.value(QStringLiteral("effects")).toArray();
+        for (const auto &item : effects) {
+            const auto obj = item.toObject();
+            const auto id = toUtf8(obj.value(QStringLiteral("id")).toString());
+            const auto name = toUtf8(obj.value(QStringLiteral("name")).toString());
+            if (!id.empty() && !name.empty()) result.emplace(id, name);
+        }
+        return result;
+    }();
+    return names;
+}
+
+template<typename Number>
+static bool appendMixNumber(std::string &o, Number value)
+{
+    char buf[48];
+    const auto result = std::to_chars(buf, buf + sizeof(buf), value);
+    if (result.ec != std::errc()) return false;
+    o.append(buf, result.ptr);
+    return true;
+}
+
+// Hash the exact float bits and render from the same guarded copy. A failed read
+// invalidates the entire revision, never a silently truncated or zero-filled mix.
+static bool scanMixEffects(uintptr_t gb, const MixEffects &effects, FnvHasher &hash,
+                           std::string *json, bool compact)
+{
+    hash.u32(effects.count);
+    const uint32_t limit = effects.master ? (uint32_t)_countof(effects.stages) : effects.count;
+    std::vector<float> params;
+    std::string id;
+    bool first = true;
+    for (uint32_t i = 0; i < limit; ++i) {
+        if (effects.master && !effects.stages[i]) continue;
+        // Preserve mix1 byte-for-byte for a full rack. Sparse racks also need
+        // the stage index so moving the same effect changes the revision.
+        if (effects.master && effects.count != limit) hash.u32(i);
+        bool bypass = false;
+        uintptr_t eff = 0, ref = 0;
+        uint32_t count = 0;
+        VecRaw v;
+        if (!readMixEffect(gb, effects, i, bypass, id, eff) ||
+            !safeCallU32(gb + RVA_EFFECT_PARAMCOUNT, (const void *)eff, count) || count > 4096 ||
+            !safeCallPtr(gb + RVA_EFFECT_PARAMS, (const void *)eff, ref) ||
+            !readVecRaw(ref, v) || v.end - v.begin != count * sizeof(float))
+            return false;
+        params.resize(count);
+        if (count && (v.begin < 0x10000 || !safeCopy(params.data(), (const void *)v.begin, count * sizeof(float))))
+            return false;
+        hash.str(id);
+        hash.boolean(bypass);
+        hash.u32(count);
+        if (json) {
+            auto &o = *json;
+            if (!first) o += ',';
+            first = false;
+            o += "{\"effect\":";
+            if (!appendMixNumber(o, i)) return false;
+            o += ",\"id\":";
+            appendJsonString(o, id);
+            o += bypass ? ",\"bypass\":true" : ",\"bypass\":false";
+            if (compact) {
+                const auto &names = mixEffectNames();
+                const auto name = names.find(id);
+                o += ",\"name\":";
+                if (name != names.end()) appendJsonString(o, name->second);
+                else o += "null";
+                o += ",\"paramCount\":";
+                if (!appendMixNumber(o, count)) return false;
+            } else {
+                o += ",\"params\":[";
+            }
+        }
+        for (uint32_t j = 0; j < count; ++j) {
+            if (!std::isfinite(params[j])) return false;
+            uint32_t bits = 0;
+            memcpy(&bits, &params[j], sizeof(bits));
+            hash.u32(bits);
+            if (json && !compact) {
+                if (j) *json += ',';
+                if (!appendMixNumber(*json, params[j])) return false;
+            }
+        }
+        if (json) {
+            *json += compact ? "}" : "]}";
+            if (json->size() > kMaxResponseFrame) return false;
+        }
+    }
+    return true;
+}
+
+static std::string scanMix(uintptr_t gb, uintptr_t score, const Snapshot *snap,
+                           int filter, std::string *json, bool compact, bool embedInDocState) noexcept
+{
+    try {
+        if (gb < 0x10000 || score < 0x10000) return {};
+        // Use the standard FNV-1a 64-bit offset basis without changing rev3's legacy seed.
+        FnvHasher hash{14695981039346656037ULL};
+        MixEffects master;
+        if (json) {
+            auto &o = *json;
+            o.reserve(compact ? 4096 : 16384);
+            // Standalone mix_state prepends its own document/undo envelope.
+            if (embedInDocState) o += "{\"ok\":true";
+            o += ",\"masterEffects\":[";
+        }
+        if (!readMasterEffects(gb, score, master) || !scanMixEffects(gb, master, hash, json, compact)) return {};
+
+        // Writes and mix_state only need the live track vector, not a whole note snapshot.
+        uintptr_t ref = 0;
+        VecRaw tracks;
+        uint32_t count = 0;
+        if (!safeCallU32(gb + RVA_SCORE_TRACKCOUNT, (const void *)score, count) ||
+            !safeCallPtr(gb + RVA_SCORE_TRACKS, (const void *)score, ref) ||
+            !readVecRaw(ref, tracks) || tracks.end - tracks.begin != uint64_t(count) * 16 ||
+            (filter >= 0 && (uint32_t)filter >= count)) return {};
+        if (snap && snap->ok && (snap->scorePtr != score || snap->tracks.size() != count)) return {};
+        hash.u32(count);
+        if (json) *json += "],\"tracks\":[";
+        for (uint32_t ti = 0; ti < count; ++ti) {
+            uintptr_t track = 0, snd = 0;
+            if (!readSharedPtrRaw(tracks.begin, ti, track) || track < 0x10000 ||
+                (snap && snap->ok && snap->tracks[ti].rawPtr != track)) return {};
+            size_t sounds = SIZE_MAX;
+            if (!readTrackSoundPtr(gb, track, 0, snd, &sounds) && sounds != 0) return {};
+            hash.u32((uint32_t)sounds);
+            // Filtering affects serialization only. All tracks contribute to mix1.
+            std::string *out = (filter < 0 || ti == (uint32_t)filter) ? json : nullptr;
+            if (out) {
+                if (filter < 0 && ti) *out += ",";
+                *out += "{\"track\":";
+                if (!appendMixNumber(*out, ti)) return {};
+                *out += ",\"sounds\":[";
+            }
+            for (unsigned si = 0; si < sounds; ++si) {
+                if (si && !readTrackSoundPtr(gb, track, si, snd)) return {};
+                std::string patchId, name, label;
+                MixEffects effects;
+                if (!readSoundPatchId(gb, snd, patchId) ||
+                    !readMixString(gb + RVA_SOUND_NAME, snd, name) ||
+                    !readMixString(gb + RVA_SOUND_LABEL, snd, label) ||
+                    !readSoundEffects(gb, snd, effects)) return {};
+                hash.str(patchId);
+                hash.str(name);
+                hash.str(label);
+                if (out) {
+                    if (si) *out += ",";
+                    *out += "{\"sound\":";
+                    if (!appendMixNumber(*out, si)) return {};
+                    *out += ",\"patchId\":";
+                    appendJsonString(*out, patchId);
+                    *out += ",\"name\":"; appendJsonString(*out, name);
+                    *out += ",\"label\":"; appendJsonString(*out, label);
+                    *out += ",\"effects\":[";
+                    if (out->size() > kMaxResponseFrame) return {};
+                }
+                if (!scanMixEffects(gb, effects, hash, out, compact)) return {};
+                if (out) *out += "]}";
+            }
+            if (out) *out += "]}";
+        }
+        if (json) *json += embedInDocState ? "]}" : "]";
+        char revision[32];
+        sprintf_s(revision, sizeof(revision), "mix1-%016llx", (unsigned long long)hash.h);
+        return revision;
+    } catch (...) {
+        return {};
+    }
+}
+
+static std::string computeMixRevision(uintptr_t gb, uintptr_t score, const Snapshot *snap) noexcept
+{
+    return scanMix(gb, score, snap, -1, nullptr, false, false);
+}
+
+static bool parseMixTrack(const std::string &token, int &track)
+{
+    // from_chars rejects trailing junk and overflow (strtol saturates on Win64).
+    const char *begin = token.data(), *end = begin + token.size();
+    if (begin != end && *begin == '+') ++begin;
+    const auto parsed = std::from_chars(begin, end, track);
+    return parsed.ec == std::errc() && parsed.ptr == end && track >= 0;
+}
+
+static bool mixTrackOutOfRange(uintptr_t gb, uintptr_t score, int filter)
+{
+    uint32_t count = 0;
+    return filter >= 0 && safeCallU32(gb + RVA_SCORE_TRACKCOUNT, (const void *)score, count) &&
+           (uint32_t)filter >= count;
+}
+
+static std::string getMixStateJson(const std::string &arg)
+{
+    auto t = splitTokens(arg);
+    const bool compact = !t.empty() && t.back() == "compact";
+    if (compact) t.pop_back();
+    if (t.size() > 2 || std::find(t.begin(), t.end(), "compact") != t.end())
+        return errorJson("mix_state", "invalid_argument", "usage: mix_state [doc|-] [track|-] [compact]");
+    int filter = -1;
+    if (t.size() == 2 && t[1] != "-" && !parseMixTrack(t[1], filter))
+        return errorJson("mix_state", "invalid_track", "track must be >= 0");
+    ChainInfo ci;
+    if (!resolveChain(ci) || (ci.viewCount > 1 && !ci.viewCurrent))
+        return errorJson("mix_state", "no_active_document", ci.error);
+    std::string id = ensureDocumentId(ci.view, ci.idoc, ci.score);
+    if (!t.empty() && t[0] != "-" && t[0] != id)
+        return errorJson("mix_state", "document_id_mismatch", "document id mismatch");
+    uintptr_t gb = moduleBase(L"GPCore.dll");
+    if (gb < 0x10000) return errorJson("mix_state", "gpcore_missing");
+    if (mixTrackOutOfRange(gb, ci.score, filter))
+        return errorJson("mix_state", "track_index_out_of_range");
+    std::string body;
+    std::string revision = scanMix(gb, ci.score, nullptr, filter, &body, compact, false);
+    if (revision.empty()) return errorJson("mix_state", "mix_read_failed");
+    std::string o = "{\"ok\":true,\"cmd\":\"mix_state\",\"documentId\":";
+    appendJsonString(o, id);
+    o.reserve(body.size() + 256);
+    appendMixStatus(o, ci, gb, revision, true);
+    o += body;
+    o += '}';
+    return o;
+}
+
+static void appendMixWriteStatus(std::string &o, const ChainInfo &ci, uintptr_t gb)
+{
+    appendMixStatus(o, ci, gb, computeMixRevision(gb, ci.score, nullptr), false);
+}
 
 static std::string setChannelStripParamJson(const std::string &arg)
 {
@@ -187,7 +537,11 @@ static std::string setChannelStripParamJson(const std::string &arg)
     float beforeV = 0.0f;
     if (!safeCallFloatU32(gb + 0x39C9E0, (const void *)cs, (uint32_t)index, beforeV)) return errorJson("channelstrip_param", "read_failed", "parameter read failed");
     if (beforeV == (float)value) {
-        return "{\"ok\":true,\"cmd\":\"channelstrip_param\",\"noop\":true,\"undoStepsAdded\":0,\"track\":" + std::to_string(track) + ",\"index\":" + std::to_string(index) + ",\"value\":" + std::to_string(beforeV) + "}";
+        std::string o = "{\"ok\":true,\"cmd\":\"channelstrip_param\",\"noop\":true,\"undoStepsAdded\":0";
+        o += ",\"track\":" + std::to_string(track) + ",\"index\":" + std::to_string(index);
+        o += ",\"value\":" + std::to_string(beforeV);
+        appendMixWriteStatus(o, ci, gb);
+        return o + "}";
     }
     WriteCtx w; std::string werr;
     if (!makeWriteCtx(ci, w, werr)) return errorJson("channelstrip_param", "write_ctx_failed", werr);
@@ -199,9 +553,10 @@ static std::string setChannelStripParamJson(const std::string &arg)
     }
     float afterV = 0.0f;
     bool afterOk = safeCallFloatU32(gb + 0x39C9E0, (const void *)cs, (uint32_t)index, afterV);
-    std::string o = "{\"ok\":"; o += (afterOk && afterV != (float)value) ? "false" : "true";
+    std::string o = "{\"ok\":" + jsonBool(afterOk && afterV == (float)value);
     o += ",\"cmd\":\"channelstrip_param\",\"track\":" + std::to_string(track) + ",\"index\":" + std::to_string(index);
     o += ",\"beforeValue\":" + std::to_string(beforeV) + ",\"afterValue\":" + std::to_string(afterV);
+    appendMixWriteStatus(o, ci, gb);
     o += ",\"noop\":false,\"undoStepsAdded\":1,\"note\":\"Score::setTrackChannelStripParameter 0x206A10; index 0..15 only; automation guard at MCP (DSPParam_11/12)\"}";
     return o;
 }
@@ -233,14 +588,19 @@ static std::string setEffectParameterJson(const std::string &arg)
     bool bb = false; std::string id; uintptr_t eff = 0;
     if (!getEffectState(w.gpcoreBase, (uintptr_t)w.score, track < 0, trackPtr, sound, effect, bb, id, &eff) || !eff)
         return errorJson("effect_param", "invalid_effect", "effect target not found");
+    uint32_t paramCount = 0;
+    if (!safeCallU32(w.gpcoreBase + RVA_EFFECT_PARAMCOUNT, (const void *)eff, paramCount) ||
+        (uint32_t)param >= paramCount)
+        return errorJson("effect_param", "invalid_param", "effect parameter index out of range");
     float beforeV = 0.0f;
     if (!safeCallFloatU32(w.gpcoreBase + 0x39C9E0, (const void *)eff, param, beforeV))
         return errorJson("effect_param", "parameter_read_failed", "Effect::parameter failed");
     if (beforeV == (float)value) {
         std::string o = "{\"ok\":true,\"cmd\":\"effect_param\",\"noop\":true,\"undoStepsAdded\":0,\"documentId\":"; appendJsonString(o, curDoc);
         o += ",\"effectId\":"; appendJsonString(o, id);
-        o += ",\"param\":" + std::to_string(param) + ",\"value\":" + std::to_string(value) + "}";
-        return o;
+        o += ",\"param\":" + std::to_string(param) + ",\"value\":" + std::to_string(value);
+        appendMixWriteStatus(o, ci, w.gpcoreBase);
+        return o + "}";
     }
     uintptr_t clone = 0;
     if (!safeCallPtr(w.gpcoreBase + 0x39C8E0, (const void *)eff, clone) || !clone)
@@ -256,13 +616,14 @@ static std::string setEffectParameterJson(const std::string &arg)
     float afterV = beforeV;
     bool afterOk = getEffectState(w.gpcoreBase, (uintptr_t)w.score, track < 0, trackPtr, sound, effect, ab, aid, &aeff) &&
                    safeCallFloatU32(w.gpcoreBase + 0x39C9E0, (const void *)aeff, param, afterV);
-    std::string o = "{\"ok\":"; o += (afterOk && afterV != (float)value) ? "false" : "true";
+    std::string o = "{\"ok\":" + jsonBool(afterOk && afterV == (float)value);
     o += ",\"cmd\":\"effect_param\",\"documentId\":"; appendJsonString(o, curDoc);
     o += ",\"track\":" + std::to_string(track) + ",\"sound\":" + std::to_string(sound) + ",\"effect\":" + std::to_string(effect);
     o += ",\"effectId\":"; appendJsonString(o, afterOk ? aid : id);
     o += ",\"param\":" + std::to_string(param);
     o += ",\"beforeValue\":" + std::to_string(beforeV) + ",\"afterValue\":" + std::to_string(afterV);
     o += ",\"afterBypass\":"; o += ab ? "true" : "false";
+    appendMixWriteStatus(o, ci, w.gpcoreBase);
     o += ",\"noop\":false,\"undoStepsAdded\":1";
     o += ",\"note\":\"Effect::cloneEffect 0x39C8E0 + setParameter 0x39CB50 + Score::setEffect 0x4FC020; preserves bypass/automation by clone\"}";
     return o;
@@ -294,47 +655,10 @@ static std::string setMasterVolPanJson(const std::string &arg)
     }
     std::string o = "{\"ok\":true,\"cmd\":\"master_volpan\",\"documentId\":"; appendJsonString(o, curDoc);
     o += ",\"control\":"; appendJsonString(o, t[1]);
+    appendMixWriteStatus(o, ci, w.gpcoreBase);
     o += ",\"value\":" + std::to_string(value);
     o += ",\"undoStepsAdded\":1,\"note\":\"Score::setMasterTrackVolumePan 0x194610; automation static-write guard pending; readback via GPIF/save\"}";
     return o;
-}
-
-static bool getEffectState(uintptr_t gb, uintptr_t score, bool master, uintptr_t trackPtr,
-                           unsigned sound, unsigned effect, bool &bypass, std::string &id,
-                           uintptr_t *effOut = nullptr)
-{
-    uintptr_t eff = 0;
-    if (master) {
-        // Score::masterTrack returns shared_ptr<MasterTrack> BY VALUE (hidden
-        // sret second); calling it as a plain pointer return caused SEH.
-        unsigned char mtBuf[16] = {0};
-        if (!safeCallHiddenSecond(gb + 0x384890, (const void *)score, mtBuf)) return false;
-        uintptr_t mt = 0;
-        if (!readU64((uintptr_t)mtBuf, mt) || !mt) return false;
-        uintptr_t mst = 0;
-        if (!safeCallPtr(gb + 0x2F70C0, (const void *)mt, mst) || !mst) return false;
-        if (!safeCallPtrU32(gb + 0x39FA70, (const void *)mst, effect, eff) || !eff) return false;
-    } else {
-        uintptr_t vec = 0;
-        if (!safeCallPtr(gb + 0x33D610, (const void *)trackPtr, vec) || !vec) return false;
-        uintptr_t begin = 0, end = 0;
-        if (!readU64(vec, begin) || !readU64(vec + 8, end)) return false;
-        uintptr_t count = (end >= begin) ? (end - begin) / 8 : 0;
-        if (sound >= count) return false;
-        uintptr_t snd = 0;
-        if (!readU64(begin + (uintptr_t)sound * 8, snd) || !snd) return false;
-        uintptr_t rse = 0, chain = 0;
-        if (!safeCallPtr(gb + 0x3A2BD0, (const void *)snd, rse) || !rse) return false;
-        if (!safeCallPtr(gb + 0x3A15C0, (const void *)rse, chain) || !chain) return false;
-        if (!safeCallPtrU32(gb + 0x4FD290, (const void *)chain, effect, eff) || !eff) return false;
-    }
-    if (effOut) *effOut = eff;
-    bool b = false;
-    if (!safeCallBool(gb + 0x39C9D0, (const void *)eff, b)) return false;
-    bypass = b;
-    uintptr_t idp = 0;
-    if (safeCallPtr(gb + 0x39C9C0, (const void *)eff, idp) && idp >= 0x10000) readMsvcString(idp, id);
-    return true;
 }
 
 static std::string setEffectBypassJson(const std::string &arg)
@@ -365,6 +689,7 @@ static std::string setEffectBypassJson(const std::string &arg)
     bool beforeB = false, afterB = false, beforeOk = false, afterOk = false;
     std::string beforeId, afterId;
     beforeOk = getEffectState(w.gpcoreBase, (uintptr_t)w.score, track < 0, trackPtr, sound, effect, beforeB, beforeId);
+    if (!beforeOk) return errorJson("effect_bypass", "invalid_effect", "effect target not found");
     try {
         ((void (__cdecl *)(void *, int, unsigned, unsigned, bool))(w.gpcoreBase + 0x1F1C00))(
             w.score, track, (unsigned)sound, (unsigned)effect, bypass != 0);
@@ -375,7 +700,7 @@ static std::string setEffectBypassJson(const std::string &arg)
     std::string eid = afterOk ? afterId : beforeId;
     bool noop = beforeOk && afterOk && beforeB == afterB;
     bool applied = afterOk && (afterB == (bypass != 0));
-    std::string o = "{\"ok\":"; o += (afterOk && !applied) ? "false" : "true";
+    std::string o = "{\"ok\":" + jsonBool(applied);
     o += ",\"cmd\":\"effect_bypass\",\"documentId\":"; appendJsonString(o, curDoc);
     o += ",\"track\":" + std::to_string(track) + ",\"sound\":" + std::to_string(sound) + ",\"effect\":" + std::to_string(effect);
     o += ",\"requestedBypass\":"; o += bypass ? "true" : "false";
@@ -385,8 +710,13 @@ static std::string setEffectBypassJson(const std::string &arg)
     o += ",\"readbackOk\":"; o += (beforeOk && afterOk) ? "true" : "false";
     o += ",\"noop\":"; o += noop ? "true" : "false";
     o += ",\"undoStepsAdded\":"; o += (!noop && afterOk) ? "1" : "0";
-    if (afterOk && !applied) o += ",\"error\":\"effect_bypass_not_applied\"";
-    o += ",\"note\":\"Score::setEffectBypass 0x1F1C00; helper no-ops when requested==isBypass; readback Effect::isBypass 0x39C9D0\"}";
+    appendMixWriteStatus(o, ci, w.gpcoreBase);
+    if (!applied) o += ",\"error\":\"effect_bypass_not_applied\"";
+    char rva[16];
+    sprintf_s(rva, sizeof(rva), "0x%06X", RVA_EFFECT_ISBYPASS);
+    o += ",\"note\":\"Score::setEffectBypass 0x1F1C00; helper no-ops when requested==isBypass; readback Effect::isBypass ";
+    o += rva;
+    o += "\"}";
     return o;
 }
 
@@ -490,24 +820,6 @@ static std::string listSoundbanksJson(const std::string &arg)
     return o;
 }
 
-static std::string readSoundPatchId(uintptr_t gb, uintptr_t snd)
-{
-    uintptr_t rse = 0;
-    if (!snd || !safeCallPtr(gb + RVA_SOUND_RSE, (const void *)snd, rse) || rse < 0x10000)
-        return std::string();
-    uintptr_t spPtr = 0;
-    if (!safeCallPtr(gb + RVA_RSESOUND_PATCH, (const void *)rse, spPtr) || spPtr < 0x10000)
-        return std::string();
-    uintptr_t patch = 0;
-    if (!readU64(spPtr, patch) || patch < 0x10000)
-        return std::string();
-    uintptr_t idp = 0;
-    std::string id;
-    if (safeCallPtr(gb + RVA_SBPATCH_ID, (const void *)patch, idp) && idp >= 0x10000)
-        readMsvcString(idp, id);
-    return id;
-}
-
 static std::string setTrackSoundJson(const std::string &arg)
 {
     // usage: set_track_sound <doc> <track> <sound> <patch_hex> [name_hex|-] [label_hex|-]
@@ -549,17 +861,18 @@ static std::string setTrackSoundJson(const std::string &arg)
     if (!patchSp)
         return errorJson("set_track_sound", "soundbank_patch_not_found", "no soundbank patch with id: " + patchId);
 
-    uintptr_t vec = 0, begin = 0, end = 0, curSnd = 0;
-    if (!safeCallPtr(gb + RVA_TRACK_SOUNDS, (const void *)trackPtr, vec) || !vec ||
-        !readU64(vec, begin) || !readU64(vec + 8, end))
-        return errorJson("set_track_sound", "sounds_unavailable", "Track::sounds failed");
-    uintptr_t cnt = (end >= begin) ? (end - begin) / 8 : 0;
-    if ((uintptr_t)sound >= cnt)
-        return errorJson("set_track_sound", "sound_index_out_of_range", "sound index out of range");
-    if (!readU64(begin + (uintptr_t)sound * 8, curSnd) || curSnd < 0x10000)
+    uintptr_t curSnd = 0;
+    size_t count = SIZE_MAX;
+    if (!readTrackSoundPtr(gb, trackPtr, (unsigned)sound, curSnd, &count)) {
+        if (count == SIZE_MAX)
+            return errorJson("set_track_sound", "sounds_unavailable", "Track::sounds failed");
+        if ((size_t)sound >= count)
+            return errorJson("set_track_sound", "sound_index_out_of_range", "sound index out of range");
         return errorJson("set_track_sound", "sound_pointer_null", "current sound pointer is null");
-
-    std::string beforePatch = readSoundPatchId(gb, curSnd);
+    }
+    std::string beforePatch;
+    if (!readSoundPatchId(gb, curSnd, beforePatch))
+        return errorJson("set_track_sound", "sound_patch_unavailable");
     std::vector<unsigned char> sndBuf(4096, 0);
     bool copied = false;
     try {
@@ -583,16 +896,11 @@ static std::string setTrackSoundJson(const std::string &arg)
         return errorJson("set_track_sound", "set_track_sound_exception", "unknown");
     }
 
-    uintptr_t afterVec = 0, abegin = 0, aend = 0, afterSnd = 0;
+    uintptr_t afterSnd = 0;
     std::string afterPatch;
-    if (safeCallPtr(gb + RVA_TRACK_SOUNDS, (const void *)trackPtr, afterVec) && afterVec &&
-        readU64(afterVec, abegin) && readU64(afterVec + 8, aend) &&
-        (uintptr_t)sound < ((aend >= abegin) ? (aend - abegin) / 8 : 0) &&
-        readU64(abegin + (uintptr_t)sound * 8, afterSnd) && afterSnd >= 0x10000) {
-        afterPatch = readSoundPatchId(gb, afterSnd);
-    }
+    bool ok = readTrackSoundPtr(gb, trackPtr, (unsigned)sound, afterSnd) &&
+              readSoundPatchId(gb, afterSnd, afterPatch) && afterPatch == patchId;
     unsigned ucAfter = wrUndoCount(w);
-    bool ok = (afterPatch == patchId);
     std::string o = "{\"ok\":"; o += ok ? "true" : "false";
     o += ",\"cmd\":\"set_track_sound\",\"documentId\":"; appendJsonString(o, curDoc);
     o += ",\"track\":" + std::to_string(track) + ",\"sound\":" + std::to_string(sound);
@@ -600,6 +908,7 @@ static std::string setTrackSoundJson(const std::string &arg)
     o += ",\"patchIdAfter\":"; appendJsonString(o, afterPatch);
     o += ",\"undo_count\":" + std::to_string((unsigned long)ucAfter);
     o += ",\"maximum_undo\":" + std::to_string((unsigned long)maxUc);
+    appendMixWriteStatus(o, ci, gb);
     if (!ok) o += ",\"error\":\"verification_failed\"";
     o += "}";
     return o;

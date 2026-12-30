@@ -141,15 +141,20 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(info["schema_version"], "1.0")
         self.assertEqual(info["catalog_version"], "1.14.0")
         reg = C.load_registry()
-        ids = [c["id"] for c in reg["capabilities"]]
+        implemented = reg["capabilities"] + check_catalog.workflow_capabilities(reg)
+        ids = [c["id"] for c in implemented]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(len(reg["capabilities"]), 69)
+        self.assertEqual(len(implemented), 70)
         self.assertEqual(len(reg["planned"]), 0)
-        for c in reg["capabilities"]:
+        for c in implemented:
             self.assertTrue(c["implemented"])
             self.assertTrue(c["executable"])
             self.assertEqual(c["status"], "implemented")
-            self.assertEqual(c["binding"]["op"], c["id"])
+            if c["binding"]["mcp_tool"] == "gp8_apply_edits":
+                self.assertEqual(c["binding"]["op"], c["id"])
+            else:
+                self.assertEqual(c["binding"]["mcp_tool"], "gp8_" + c["id"])
+                self.assertNotIn("array", c["binding"])
             self.assertTrue(c["tests"])
             self.assertTrue(c["examples"])
         for p in reg["planned"]:
@@ -160,9 +165,10 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(p["examples"], [])
 
     def test_list_default_only_implemented(self):
+        # The v1 Python API lists only the entries accepted by gp8_apply_edits.
         res = C.list_capabilities()
         self.assertTrue(res["ok"])
-        self.assertEqual(res["count"], 69)
+        self.assertEqual(res["count"], len(C.load_registry()["capabilities"]))
         self.assertTrue(all(c["implemented"] is True and c["executable"] is True for c in res["capabilities"]))
         ids = [c["id"] for c in res["capabilities"]]
         self.assertIn("add_midi", ids)
@@ -172,12 +178,13 @@ class RegistryTests(unittest.TestCase):
 
     def test_list_include_planned(self):
         res = C.list_capabilities(include_planned=True)
-        self.assertEqual(res["count"], 69)
+        op_count = len(C.load_registry()["capabilities"])
+        self.assertEqual(res["count"], op_count)
         planned = [c for c in res["capabilities"] if c["implemented"] is False]
         self.assertEqual(len(planned), 0)
         self.assertTrue(all(c["executable"] is False for c in planned))
-        self.assertEqual(C.list_capabilities(implemented_only=True)["count"], 69)
-        self.assertEqual(C.list_capabilities(implemented_only=False)["count"], 69)
+        self.assertEqual(C.list_capabilities(implemented_only=True)["count"], op_count)
+        self.assertEqual(C.list_capabilities(implemented_only=False)["count"], op_count)
 
     def test_list_filters(self):
         note = C.list_capabilities({"category": "note"})
@@ -568,6 +575,103 @@ class ServerParityTests(unittest.TestCase):
         cls.srv = _load_server()
         if cls.srv is None:
             raise unittest.SkipTest("gp8_mcp_server.py not importable; server parity skipped")
+
+    def _catalog_call(self, name, **args):
+        reply = self.srv.tool_call(name, args)
+        self.assertFalse(reply["isError"], reply)
+        return json.loads(reply["content"][0]["text"])
+
+    def test_compact_response_flags(self):
+        schemas = {t["name"]: t["inputSchema"] for t in self.srv.TOOLS}
+        for name, keys in (("gp8_get_document_state", ("compact", "mix_compact")),
+                           ("gp8_save", ("compact",)), ("gp8_set_stylesheet", ("compact",))):
+            schema = schemas[name]
+            for key in keys:
+                with self.subTest(tool=name, key=key):
+                    prop = schema["properties"][key]
+                    self.assertEqual(prop["type"], "boolean")
+                    self.assertIs(prop["default"], False)
+                    self.assertTrue(prop["description"])
+                    self.assertNotIn(key, schema.get("required", []))
+                    self.assertIn(key, self.srv._ALLOWED_ARGS[name])
+
+        doc = schemas["gp8_get_document_state"]
+        for args in ({}, {"compact": True}, {"mix_compact": False},
+                     {"include_mix": True, "track": 0, "compact": True, "mix_compact": False}):
+            self.assertEqual(check_catalog.validate_schema(args, doc), [], args)
+        for args in ({"track": 0}, {"track": 0, "include_mix": False}, {"mix_compact": True},
+                     {"include_mix": True, "track": -1}, {"compact": "false"}):
+            self.assertTrue(check_catalog.validate_schema(args, doc), args)
+
+        style = schemas["gp8_set_stylesheet"]
+        for args in ({"document_id": "d1", "compact": True},
+                     {"document_id": "two tokens", "header_diagrams": "clear"},
+                     {"document_id": "d1", "header_diagrams": "invalid"}):
+            self.assertTrue(check_catalog.validate_schema(args, style), args)
+
+    def test_compact_tool_profiles(self):
+        def wire(value):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+        full = wire(self.srv.TOOLS)
+        compact = self.srv.select_tools(compact_schema=True)
+        core = self.srv.select_tools(toolset="core", compact_schema=True)
+        self.assertEqual(wire(self.srv.TOOLS), full)
+        self.assertEqual(len(compact), 39)
+        self.assertEqual(len(core), 20)
+        self.assertEqual({t["name"] for t in core}, self.srv.CORE_TOOL_NAMES)
+        self.assertLessEqual(len(self.srv.SERVER_INSTRUCTIONS.encode("utf-8")), 1350)
+        self.assertLessEqual(len(wire(compact)), 22500)
+        self.assertLessEqual(len(wire(core)), 13200)
+        tools = {t["name"]: t for t in json.loads(wire(compact))}
+        self.assertLessEqual(len(wire(tools["gp8_set_stylesheet"])), 560)
+        self.assertLessEqual(len(wire(tools["gp8_set_track_sound"])), 460)
+        for original in self.srv.TOOLS:
+            name = original["name"]
+            tool = tools[name]
+            self.assertEqual(tool["annotations"], original["annotations"], name)
+            schema = tool["inputSchema"]
+            self.assertEqual(set(schema["properties"]), self.srv._ALLOWED_ARGS[name], name)
+            self.assertEqual(schema.get("required"), original["inputSchema"].get("required"), name)
+
+        # Python callers use items["properties"], but the wire schema must allow
+        # the separate, closed set_anacrusis branch alongside the eight catalog ops.
+        props = tools["gp8_apply_edits"]["inputSchema"]["properties"]
+        items = props["structure_ops"]["items"]
+        self.assertNotIn("properties", items)
+        self.assertEqual(check_catalog.validate_schema({"op": "set_anacrusis", "enabled": True}, items), [])
+        self.assertTrue(check_catalog.validate_schema({"op": "set_anacrusis", "enabled": 1}, items))
+        caps = C.load_registry()["capabilities"]
+        for array, item in (("edits", props["edits"]["items"]), ("structure_ops", items["oneOf"][0])):
+            expected = [c["id"] for c in caps if c["binding"]["array"] == array]
+            self.assertEqual(item["properties"]["op"]["enum"], expected)
+
+    def test_stylesheet_contract(self):
+        for compact in (False, True):
+            for planned in (False, True):
+                result = self._catalog_call("gp8_list_capabilities", compact=compact, include_planned=planned)
+                self.assertEqual(result["count"], 70)
+                self.assertEqual(len({c["id"] for c in result["capabilities"]}), 70)
+            ui = self._catalog_call("gp8_list_capabilities", category="ui", target_level="score",
+                                    query="stylesheet", compact=compact)
+            self.assertEqual([c["id"] for c in ui["capabilities"]], ["set_stylesheet"])
+            desc = self._catalog_call("gp8_describe_capability", id="set_stylesheet", compact=compact)
+            self.assertTrue(desc["implemented"] and desc["executable"])
+            self.assertEqual(desc["binding"], {"mcp_tool": "gp8_set_stylesheet", "pipe_token": "set_stylesheet"})
+            self.assertEqual(desc["param_constraints"][0]["fields"], check_catalog.STYLESHEET_FIELDS)
+            self.assertEqual({p["name"] for p in desc["params"]}, self.srv._ALLOWED_ARGS["gp8_set_stylesheet"])
+            flag = next(p for p in desc["params"] if p["name"] == "compact")
+            self.assertEqual(flag["type"], "boolean")
+            self.assertIs(flag["default"], False)
+            self.assertFalse(flag.get("required", False))
+            if not compact:
+                self.assertEqual(desc["source_rva"], [
+                    "0x3848E0", "0x386B00", "0x4E6200", "0x4E3550", "0x4E64F0", "0x4E3BB0",
+                    "0x4E6140", "0x4E3410", "0x4E6430", "0x4E3A70", "0x4E7450", "0x4E9470", "0x4EA7B0"])
+        for array in ("edits", "structure_ops"):
+            rejected = C.validate_apply_edits_request({array: [{"op": "set_stylesheet"}]})
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(rejected["errors"][0]["code"], "unregistered_op")
 
     def _server_accepts(self, array, entry):
         req = {"document_id": "doc", "expected_revision": "rev", "request_id": "rid1",

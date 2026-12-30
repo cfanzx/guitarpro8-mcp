@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""gp8_tool_schemas.py - 38 MCP tool declarations, instructions and op/key maps.
+"""gp8_tool_schemas.py - 39 MCP tool declarations, instructions and op/key maps.
 
 Single source for SERVER_INSTRUCTIONS, TOOLS (annotated), _ALLOWED_ARGS and the
 gp8_apply_edits write-op whitelist / parameter-key maps. gp8_apply_edits' prose was
@@ -9,6 +9,7 @@ hint is retained (full per-op docs live in the capability catalog).
 """
 from __future__ import annotations
 
+import copy
 import os
 import sys
 
@@ -16,29 +17,43 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _CATALOG_DIR = os.environ.get("GP8_CATALOG_DIR") or os.path.join(os.path.dirname(_HERE), "catalog")
 if _CATALOG_DIR not in sys.path:
     sys.path.insert(0, _CATALOG_DIR)
+import gp8_catalog as _catalog
 import gp8_catalog_mcp as _catalog_mcp
 import gp8_effects_catalog as _effects_catalog
 
 
 SERVER_INSTRUCTIONS = (
-    "Facade over the Guitar Pro 8 in-process handler (Gp8HandM25.dll m25-0.19.2; 38 tools, "
-    "69 implemented capabilities). Working-copy isolation protects original .gp files; "
+    "Guitar Pro 8 in-process handler (Gp8HandM25.dll m25-0.19.3; 39 tools, "
+    "70 implemented capabilities). Use compact=true for smaller replies where supported. "
+    "Working copies protect original .gp files. "
     "F17 version gate locks GuitarPro.exe 8.1.5.31 + GPCore.dll hash (exeHashMatched diagnostic). "
     "Indexing: 1-based global bars, 1-based staff/voice, 0-based beat/note indices; "
     "use 1-based stringNumber on stringed tracks and 0-based string on piano/vocal/drums. "
     "Revision: rev3 (fnv1a64-semantic-v3) includes hidden beat/note/bar fields and tempoAutomations; "
-    "writes require document_id + expected_revision + request_id and verify fail-closed. "
+    "gp8_apply_edits requires document_id + expected_revision + request_id and verifies fail-closed. "
     "Use gp8_list_capabilities/gp8_describe_capability for full op schemas (including "
     "set_repeat, set_accent, set_chord, unset_chord, set_lyrics, techniques, patterns) and "
     "gp8_list_effects/gp8_describe_effect for AMOverloud parameters. "
-    "Undo limit is 69 steps (watch undo_remaining/undo_low_warning; checkpoint with gp8_save + gp8_reopen). "
+    "Undo limit is 69 steps (watch undo_remaining/undo_low_warning). "
+    "gp8_save(clear_undo=true) clears undo and redo history after a verified save without reopening. "
     "gp8_export_wav supports optional bar_from/bar_to range, isolated single-track export, and ensure_parent=true. "
     "unsupportedFields lists only articulations/articulationNames/elementNames/dirty/dynamicName/"
     "velocityCurves/tempoPositionUnits/lastUserSelection. Empty voices require structure_ops create_beat first."
 )
 
 
-# Base 33 tools (compact prose; op enums driven by catalog below)
+# v1 indexes capabilities[] exclusively as gp8_apply_edits ops. Keep standalone
+# tools in workflow_tools and expose them to MCP discovery without adding an op.
+_WORKFLOW_CAPABILITIES = {c["id"]: c for c in _catalog.load_registry()["workflow_tools"]
+                          if c.get("implemented") is True}
+_STYLESHEET_SPEC = _WORKFLOW_CAPABILITIES["set_stylesheet"]
+_STYLESHEET_PARAMS = {p["name"]: p for p in _STYLESHEET_SPEC["params"]}
+# This list is ordered by the native set_stylesheet pipe contract.
+_STYLESHEET_FIELDS = {key: tuple(_STYLESHEET_PARAMS[key]["enum"])
+                      for key in _STYLESHEET_SPEC["param_constraints"][0]["fields"]}
+
+
+# Base tools (compact prose; op enums driven by catalog below)
 TOOLS = [{'name': 'gp8_get_score_summary',
   'description': 'Read the current Guitar Pro 8 score summary as JSON: documentId, semantic rev3 revision, title, file '
                  'path, globalBarCount (1-based global bars, e.g. 99), track list (name, staffCount, staffBarCounts, '
@@ -47,7 +62,7 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                  'Read-only. Global context: tempoOk/tempoDetail/tempoAutomations (read-only Tempo automation probe; '
                  'no tempoValue/tempoManager calls), sections, barDurationMismatch{count,issues[]}, and masterBars[] '
                  'with per-bar '
-                 '{bar,tripletFeel,timeSignature{numerator,denominator,text,isTernary,quarterCountNum,quarterCountDen,quarterCount},keySignature{accidentalCount,isMajor,mode,transposeAsSharps,transposeAs,text},section{present,letter,text},tempo,tempoChangesInBar,hasAnacrusis,hasFreeTime,flagsOk}. '
+                 '{bar,tripletFeel,timeSignature{numerator,denominator,text,isTernary,quarterCountNum,quarterCountDen,quarterCount},keySignature{accidentalCount,isMajor,mode,transposeAsSharps,transposeAs,text},section{present,letter,text},tempo,tempoChangesInBar,hasAnacrusis,hasFermata,hasFreeTime,flagsOk}. '
                  'tempo is the value effective at bar start; tempoChangesInBar lists changes with barIndex==bar-1. '
                  'Rev3 now includes bar context + tempo automations, so older M3a rev3 values are stale. Use '
                  'documentId and revision with gp8_get_changes to detect unsaved user edits.',
@@ -58,6 +73,8 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                                  'document_id': {'type': 'string',
                                                  'description': 'Optional documentId guard; fails with '
                                                                 'document_id_mismatch if the active document differs.'},
+                                 'include_lint': {'type': 'boolean', 'default': False,
+                                                  'description': 'Check title, durations, pickup, final fermata and section labels before compaction.'},
                                  'compact': {'type': 'boolean',
                                              'description': 'Return compact summary (~1.5-3 KB): replaces per-bar '
                                                             'masterBars with masterBarChanges, slims tracks, drops '
@@ -184,8 +201,8 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
  {'name': 'gp8_status',
-  'description': 'Report MCP-to-GP8 status: running GuitarPro.exe processes, whether the gp8_hand_<pid> named pipe is '
-                 'listening, and the ping result if reachable. Never fails when Guitar Pro is not running.',
+  'description': 'Report GuitarPro.exe processes, window and pipe status, possible zombies and ping if reachable. '
+                 'No process is terminated.',
   'inputSchema': {'type': 'object',
                   'properties': {'pid': {'type': 'integer',
                                          'minimum': 1,
@@ -243,17 +260,31 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
  {'name': 'gp8_get_document_state',
-  'description': "Read the active document's IDocument state as JSON: documentId, isDirty (Qt property isDirty), "
-                 'openedFilePath, saveFilePath (both Qt properties; Unicode paths returned as UTF-8), revision (rev3). '
-                 'Useful for verifying dirty transitions and that saveToFile/backup does not hijack the binding path. '
-                 'If document_id is given it must match the active document. Read-only.',
+  'description': 'Read active document state, optionally with mixer settings and open tabs. '
+                 'Returns documentId, isDirty, openedFilePath, saveFilePath, revision, mixRevision, undoCount and maximumUndo.',
   'inputSchema': {'type': 'object',
                   'properties': {'pid': {'type': 'integer',
                                          'minimum': 1,
                                          'description': 'Optional GuitarPro.exe PID; default auto-discovers.'},
                                  'document_id': {'type': 'string',
                                                  'description': 'Optional expected documentId; mismatch returns '
-                                                                'document_id_mismatch.'}},
+                                                                'document_id_mismatch.'},
+                                 'include_mix': {'type': 'boolean', 'default': False,
+                                                 'description': 'Include mixer state in mix.'},
+                                 'track': {'type': 'integer', 'minimum': 0,
+                                           'description': 'Optional 0-based track filter for include_mix=true.'},
+                                 'include_tabs': {'type': 'boolean', 'default': False,
+                                                  'description': 'Include open documents and active tab in tabs.'},
+                                 'compact': {'type': 'boolean', 'default': False,
+                                             'description': 'Omit DLL metadata and note. Drop saveFilePath only when it matches '
+                                                            'openedFilePath. Compact requested tabs and mix. Explicit '
+                                                            'mix_compact=false keeps full mix parameters.'},
+                                 'mix_compact': {'type': 'boolean', 'default': False,
+                                                 'description': 'With include_mix=true, replace effect params with paramCount. '
+                                                                'If omitted, follow compact.'}},
+                  'if': {'anyOf': [{'required': ['track']},
+                                   {'required': ['mix_compact'], 'properties': {'mix_compact': {'const': True}}}]},
+                  'then': {'required': ['include_mix'], 'properties': {'include_mix': {'const': True}}},
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
  {'name': 'gp8_apply_edits',
@@ -264,7 +295,7 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                  'ops run first (two_phase: each op = 1 undo step; two_phase_waves: wave k = k-th op of every target, '
                  '1 undo step per wave), then edits are validated against the post-structure snapshot and run as ONE '
                  'macro; any failure rolls back already-applied structure steps (rolled_back_steps, zero net writes). '
-                 'STRUCTURE ops (8, structure_ops[]): create_beat {track,staff,bar,voice,beat (0-based insertion index '
+                 'STRUCTURE ops (structure_ops[]): create_beat {track,staff,bar,voice,beat (0-based insertion index '
                  '== beatCount appends), rhythm: whole|half|quarter|eighth|16th|32nd|64th|128th, dots? 0..3}; '
                  'remove_beat {...,beat}; add_bars {index (0 appends), count 1..64}; remove_bars {first,last, must '
                  'leave >=1 bar, requires full_file backup}; set_tempo {bpm 10..500, unit? 0..5 default 2=Quarter, '
@@ -272,7 +303,8 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                  '{bar_from,bar_to, numerator 1..64, denominator power-of-two 1..64} (GP8 expands to contiguous '
                  'same-old-time bars; changedBarsOutsideRange + warning); set_key_signature {bar_from,bar_to, '
                  'accidental_count -7..7, is_major, transpose_as_sharps? default true} (exact range; placeholder side '
-                 'effect documented); set_section {bar, letter?, text?, present? default true; false clears}. '
+                 'effect documented); set_section {bar, letter?, text?, present? default true; false clears}; '
+                 'set_anacrusis {enabled: boolean} sets the score pickup flag. '
                  'Document/bar ops are global (all tracks), structure-only (no edits[]; cannot mix '
                  'create_beat/remove_beat in the same request); beat indexes refer to the state after previous '
                  'structure_ops. CONTENT ops (47, edits[]; indexes refer to the FINAL post-structure beat list): '
@@ -375,9 +407,9 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                                                                   'counts and drops diff/readback/edit_results).'},
                                  'structure_ops': {'type': 'array',
                                                    'maxItems': 200,
-                                                   'description': 'Optional ordered structure_ops (8): beat-level '
+                                                   'description': 'Optional ordered structure_ops: beat-level '
                                                                   'create_beat/remove_beat, or document/bar ops '
-                                                                  'add_bars/remove_bars/set_tempo/set_time_signature/set_key_signature/set_section. '
+                                                                  'add_bars/remove_bars/set_tempo/set_time_signature/set_key_signature/set_section/set_anacrusis. '
                                                                   'Each committed as its own command with a model '
                                                                   "re-read; requires undo_policy='two_phase' or "
                                                                   "'two_phase_waves'. Document/bar ops are global (all "
@@ -1247,41 +1279,41 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
  {'name': 'gp8_attach',
-  'description': 'Read-only attach/safety check to the single running GuitarPro.exe: verifies process/pipe, F17 '
-                 'version_gate, document identity, dirty/path state; never modifies the document, never launches/opens '
-                 'files, never kills a process. allow_launch=true + path is delegated to gp8_open only when no GP8 is '
-                 'running.',
+  'description': 'Check the GP8 process, pipe, version gate and document. Set activate=true with document_id to switch tabs. '
+                 'With no GP8 running, allow_launch=true and path delegate to gp8_open.',
   'inputSchema': {'type': 'object',
                   'properties': {'pid': {'type': 'integer', 'minimum': 1},
                                  'document_id': {'type': 'string'},
+                                 'activate': {'type': 'boolean', 'default': False,
+                                              'description': 'Activate the specified document tab before checking it.'},
                                  'allow_launch': {'type': 'boolean'},
                                  'path': {'type': 'string'}},
                   'additionalProperties': False},
-  'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
+  'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
  {'name': 'gp8_open',
-  'description': 'B1 fail-closed open: requires no running GuitarPro.exe (never double-launches or kills an existing '
-                 'GP8; if GP8 is already running, reuse the active session via gp8_get_score_summary / gp8_attach '
-                 'instead of calling gp8_open again); canonicalizes an existing .gp path, starts GP8 on an isolated '
-                 'working copy via start-m25.ps1, '
-                 'injects the handler DLL, waits for the pipe, and verifies documentId/revision. Response keeps path '
-                 'for compatibility and also returns sourcePath (input original), workingCopyPath (isolated copy '
-                 'opened by GP8) and savePath (where GP8 saves).',
+  'description': 'Open an isolated .gp copy. Requires no running GP8 by default. Set new_tab=true to reuse an injected '
+                 'instance. Verify documentId/revision and return path, sourcePath, workingCopyPath and savePath.',
   'inputSchema': {'type': 'object',
-                  'properties': {'path': {'type': 'string'}},
+                  'properties': {'path': {'type': 'string'},
+                                 'new_tab': {'type': 'boolean', 'default': False,
+                                             'description': 'Open the isolated copy in a new GP8 tab.'}},
                   'required': ['path'],
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': False}},
  {'name': 'gp8_reopen',
-  'description': 'B1 fail-closed reopen of an instance opened by this MCP. Before calling stop-m25.ps1 it requires '
-                 'doc_state ok (doc_state_unavailable), isDirtyOk=true (dirty_state_unknown), isDirty=false unless '
-                 'strict boolean discard_unsaved=true with explicit document_id (unsaved_changes / '
-                 'discard_requires_document_id), and the active document/path to match the managed session unless '
-                 'document_id explicitly names it (active_document_mismatch). Then closes via stop-m25.ps1, restarts '
-                 'with the same openedFilePath, injects, verifies a NEW documentId and rev3 (returns both newRevision '
-                 'and new_revision).',
+  'description': 'Reload a managed tab, preferring the same GP8 window (same_window=true), or close the tab without '
+                 'reloading (close_only=true). Check document identity, path and dirty state before closing. '
+                 'Discarding unsaved changes requires discard_unsaved=true and an explicit document_id. '
+                 'On reload, verify the new documentId and rev3 revision (newRevision and new_revision).',
   'inputSchema': {'type': 'object',
                   'properties': {'document_id': {'type': 'string'},
                                  'discard_unsaved': {'type': 'boolean'},
+                                 'same_window': {'type': 'boolean', 'default': True,
+                                                 'description': 'Prefer closing and reopening the managed tab without '
+                                                                'restarting GuitarPro.exe. Set false to request a restart.'},
+                                 'close_only': {'type': 'boolean', 'default': False,
+                                                'description': 'Close only the managed tab without reloading. '
+                                                               'Requires same_window=true.'},
                                  'path': {'type': 'string'}},
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': False}},
@@ -1365,8 +1397,9 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': False}},
  {'name': 'gp8_save',
-  'description': 'B1 true Save: fail-closed preflight (document_id match, isDirty==true, openedFilePath==saveFilePath, '
-                 'local existing writable .gp, no active macro) then calls Ctrl+S-equivalent '
+  'description': 'Save the active score and optionally clear undo and redo history after a verified save (clear_undo=true). '
+                 'Preflight requires matching document_id, dirty state unless force=true, openedFilePath==saveFilePath, '
+                 'a local existing writable .gp and no active macro. Calls Ctrl+S-equivalent '
                  'IDocument::save(SavePermissionOption=0) at GuitarPro.exe RVA 0x3D3580. Never uses saveToFile. '
                  'Verifies isDirty=false and unchanged binding paths; returns clear errors before the call when '
                  'preflight fails. Residual risk: GP8 internal Save Error modal on disk-write failure, and UI '
@@ -1382,12 +1415,17 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                                            'description': 'Optional; when true, allows saving even if '
                                                           'IDocument::isDirty is false (e.g. after non-dirtying UI '
                                                           'state setters like visibility/zoom/playbackState). Default '
-                                                          'false (preserves save_not_dirty gate).'}},
+                                                          'false (preserves save_not_dirty gate).'},
+                                 'clear_undo': {'type': 'boolean', 'default': False,
+                                                'description': 'Clear undo and redo history only after an effective save '
+                                                               'with isDirtyAfter=false and macroDepth=0. Check undoCleared.'},
+                                 'compact': {'type': 'boolean', 'default': False,
+                                             'description': 'Omit before-state fields, DLL metadata and note from the save result.'}},
                   'required': ['document_id'],
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': False}},
  {'name': 'gp8_get_ui_state',
-  'description': 'Read-only UI switches & transport state: ScoreViews (index, non-contiguous .gpsv id, is_active via '
+  'description': 'Read UI switches, stylesheet settings and transport state. ScoreViews (index, non-contiguous .gpsv id, is_active via '
                  'activeView 0x3DE580, per-track visible via TrackViewGroup::isVisible 0x3E1790; never uses '
                  'isTrackVisibleInMultiTrack), per-track playbackState (Default/Solo/Mute + raw 0/1/2), '
                  'ScoreViewCollection zoom/zoom_policy/layout, read-only GPDocumentPreferences focus_factor, and GPRSE '
@@ -1494,6 +1532,14 @@ TOOLS = [{'name': 'gp8_get_score_summary',
                   'required': ['document_id'],
                   'additionalProperties': False},
   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False}},
+ {'name': 'gp8_set_stylesheet',
+  'description': _STYLESHEET_SPEC['description'] + ' Requests native redraw and dirty notification. No CommandStack undo.',
+  'inputSchema': {'type': 'object',
+                  'properties': {key: {k: copy.deepcopy(v) for k, v in p.items() if k not in ('name', 'required')}
+                                 for key, p in _STYLESHEET_PARAMS.items()},
+                  'required': [key for key, p in _STYLESHEET_PARAMS.items() if p['required']],
+                  'anyOf': [{'required': [key]} for key in _STYLESHEET_FIELDS],
+                  'additionalProperties': False}},
  {'name': 'gp8_add_track',
   'description': 'CU-001 same-document seed track creation via Score::track(seed_track) (0x386510) + '
                  "Score::createTrack (0x1DEFF0). Clones a same-document seed track's Staff/InstrumentSet/Sounds/RSE "
@@ -1577,9 +1623,84 @@ TOOLS = [{'name': 'gp8_get_score_summary',
   'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': False}}]
 
 
+# The v1 catalog exposes eight structure capabilities. The score-level pickup
+# switch has a separate, closed parameter set in the registry conventions.
+_ANACRUSIS_OP = "set_anacrusis"
+_ANACRUSIS_SPEC = _catalog_mcp.load_registry()["conventions"]["structure_op_extensions"][_ANACRUSIS_OP]
+
+
+class _StructureItems(dict):
+    """JSON Schema union with legacy Python access to the catalog branch."""
+
+    def __missing__(self, key):
+        # Existing Python consumers index items["properties"] for the v1 enum.
+        # On the wire only oneOf is emitted: a sibling enum would veto the extension.
+        if key == "properties":
+            return self["oneOf"][0]["properties"]
+        raise KeyError(key)
+
+
+def _structure_items(catalog_item):
+    pickup = {
+        "type": "object",
+        "description": _ANACRUSIS_SPEC["description"],
+        "properties": {"op": {"type": "string", "const": _ANACRUSIS_OP}, **_ANACRUSIS_SPEC["properties"]},
+        "required": ["op", *_ANACRUSIS_SPEC["required"]],
+        "additionalProperties": False,
+    }
+    return _StructureItems(oneOf=[catalog_item, pickup])
+
+
+def _list_mcp_capabilities(filters=None, include_planned=None, implemented_only=None, compact=False):
+    result = _catalog.list_capabilities(filters, include_planned, implemented_only, compact)
+    filters = filters or {}
+    query = filters.get("query", "").strip().lower()
+    for cap in _WORKFLOW_CAPABILITIES.values():
+        if any(k in filters and filters[k] != cap[k] for k in ("category", "target_level")):
+            continue
+        tracks = cap["applicable_track_types"]
+        if "track_type" in filters and "any" not in tracks and filters["track_type"] not in tracks:
+            continue
+        if query and query not in " ".join(cap[k] for k in ("id", "title", "summary")).lower():
+            continue
+        result["capabilities"].append(_catalog._compact_cap_item(cap) if compact else _catalog._public_item(cap))
+    result["count"] = len(result["capabilities"])
+    return result
+
+
+def _describe_mcp_capability(capability_id, compact=False):
+    if not isinstance(capability_id, str) or capability_id not in _WORKFLOW_CAPABILITIES:
+        return _catalog.describe_capability(capability_id, compact)
+    cap = copy.deepcopy(_WORKFLOW_CAPABILITIES[capability_id])
+    if compact:
+        return {"ok": True, "compact": True, **_catalog._compact_cap_item(cap),
+                "implemented": True, "executable": True, "binding": cap["binding"],
+                "params": [_catalog._compact_param(p) for p in cap["params"]],
+                "param_constraints": cap["param_constraints"], "clear_mode": cap["clear_mode"],
+                "known_quirks": cap["known_quirks"]}
+    return {"ok": True, "catalog_version": _catalog.load_registry()["catalog_version"],
+            "capability_id": capability_id, **cap, "capability": copy.deepcopy(cap)}
+
+
 # >>> GP8_CATALOG_V1 >>>
-TOOLS.extend(_catalog_mcp.CATALOG_TOOLS)
+# call_catalog_tool resolves these two query functions in the MCP integration
+# module. The v1 registry, index and validation used by apply_edits stay intact.
+_catalog_mcp.list_capabilities = _list_mcp_capabilities
+_catalog_mcp.describe_capability = _describe_mcp_capability
+_catalog_tools = copy.deepcopy(_catalog_mcp.CATALOG_TOOLS)
+for _tool in _catalog_tools:
+    if _tool["name"] == "gp8_list_capabilities":
+        _filters = _tool["inputSchema"]["properties"]
+        _filters["category"]["enum"].append("ui")
+        _filters["target_level"]["enum"].append("score")
+    _tool["description"] = (_tool["description"].replace("bar/context)", "bar/context/ui)")
+                            .replace("note/beat/bar)", "note/beat/bar/score)"))
+TOOLS.extend(_catalog_tools)
 _catalog_mcp.sync_apply_edits_schema(TOOLS)
+_apply_schema = next(t["inputSchema"] for t in TOOLS if t["name"] == "gp8_apply_edits")
+_structure_schema = _apply_schema["properties"]["structure_ops"]
+_CATALOG_STRUCT_KEYS = set(_structure_schema["items"]["properties"])
+_structure_schema["items"] = _structure_items(_structure_schema["items"])
 # <<< GP8_CATALOG_V1 <<<
 # >>> GP8_EFFECTS_CATALOG >>>
 TOOLS.extend(_effects_catalog.EFFECTS_TOOLS)
@@ -1611,7 +1732,7 @@ _WRITE_ANNOTATIONS = {
     "gp8_redo": {"readOnlyHint": False, "destructiveHint": True,
                  "idempotentHint": False, "openWorldHint": False},
     "gp8_save": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-    "gp8_attach": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "gp8_attach": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "gp8_open": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "gp8_reopen": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "gp8_set_track_meta": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
@@ -1623,6 +1744,7 @@ _WRITE_ANNOTATIONS = {
     "gp8_set_track_playback_state": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "gp8_transport_control": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "gp8_set_view_zoom": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "gp8_set_stylesheet": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "gp8_add_track": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "gp8_set_track_sound": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "gp8_export_wav": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
@@ -1647,32 +1769,34 @@ _ALLOWED_ARGS = {
     "gp8_list_windows": {"pid"},
     "gp8_dump_tree": {"pid", "depth"},
     "gp8_dump_actions": {"pid"},
-    "gp8_get_score_summary": {"pid", "document_id", "compact"},
+    "gp8_get_score_summary": {"pid", "document_id", "compact", "include_lint"},
     "gp8_read_bars": {"pid", "track_ids", "bar_from", "bar_to", "document_id", "fields", "omit_defaults"},
     "gp8_get_changes": {"pid", "document_id", "since_revision"},
     "gp8_stack_state": {"pid", "document_id"},
     "gp8_get_cursor_state": {"pid", "document_id"},
     "gp8_version_gate": {"pid"},
-    "gp8_get_document_state": {"pid", "document_id"},
+    "gp8_get_document_state": {"pid", "document_id", "include_mix", "track", "include_tabs",
+                               "compact", "mix_compact"},
     "gp8_apply_edits": {"pid", "document_id", "expected_revision", "target_scope",
                         "request_id", "undo_policy", "protect", "response_mode", "edits", "structure_ops"},
     "gp8_undo": {"pid", "document_id", "steps", "request_id"},
     "gp8_redo": {"pid", "document_id", "steps"},
     "gp8_backup": {"pid", "document_id"},
-    "gp8_save": {"pid", "document_id", "force"},
+    "gp8_save": {"pid", "document_id", "force", "clear_undo", "compact"},
     "gp8_get_ui_state": {"pid", "document_id"},
     "gp8_set_track_visibility": {"pid", "document_id", "track", "visible", "scope", "view_index"},
     "gp8_set_track_playback_state": {"pid", "document_id", "track", "state"},
     "gp8_transport_control": {"pid", "document_id", "action", "enabled", "volume", "bar", "position", "countdown_bars", "countdown_loop"},
     "gp8_set_view_zoom": {"pid", "document_id", "zoom", "zoom_policy"},
+    "gp8_set_stylesheet": set(_STYLESHEET_PARAMS),
     "gp8_add_track": {
         "pid", "document_id", "seed_track", "index", "clear_bars",
         "default_bar_count", "apply_default_bar_count", "multi_rest",
         "view_type", "allow_non_blank_seed",
     },
-    "gp8_attach": {"pid", "document_id", "allow_launch", "path"},
-    "gp8_open": {"path"},
-    "gp8_reopen": {"document_id", "discard_unsaved", "path"},
+    "gp8_attach": {"pid", "document_id", "allow_launch", "path", "activate"},
+    "gp8_open": {"path", "new_tab"},
+    "gp8_reopen": {"document_id", "discard_unsaved", "path", "same_window", "close_only"},
     "gp8_set_track_meta": {"document_id", "track", "name", "short_name", "color", "icon", "volume", "pan", "midi_port", "midi_primary", "midi_secondary", "midi_force", "allow_automation"},
     "gp8_effect_bypass": {"document_id", "track", "sound", "effect", "bypass"},
     "gp8_master_volume_pan": {"document_id", "control", "value", "allow_automation"},
@@ -1689,7 +1813,7 @@ _ALLOWED_ARGS.update(_catalog_mcp.CATALOG_ALLOWED_ARGS)
 _ALLOWED_ARGS.update(_effects_catalog.EFFECTS_ALLOWED_ARGS)
 # <<< GP8_EFFECTS_CATALOG <<<
 
-_WRITE_TOOLS = {"gp8_apply_edits", "gp8_undo", "gp8_redo", "gp8_backup", "gp8_save", "gp8_set_track_meta", "gp8_effect_bypass", "gp8_master_volume_pan", "gp8_effect_parameter", "gp8_channelstrip_parameter", "gp8_set_track_visibility", "gp8_set_track_playback_state", "gp8_transport_control", "gp8_set_view_zoom", "gp8_add_track", "gp8_set_track_sound", "gp8_export_wav"}
+_WRITE_TOOLS = {"gp8_apply_edits", "gp8_undo", "gp8_redo", "gp8_backup", "gp8_save", "gp8_set_track_meta", "gp8_effect_bypass", "gp8_master_volume_pan", "gp8_effect_parameter", "gp8_channelstrip_parameter", "gp8_set_track_visibility", "gp8_set_track_playback_state", "gp8_transport_control", "gp8_set_view_zoom", "gp8_set_stylesheet", "gp8_add_track", "gp8_set_track_sound", "gp8_export_wav"}
 
 _EDIT_OP_MAP = {
     "set_fret": "fret",
@@ -1788,12 +1912,9 @@ _EDIT_ALLOWED_KEYS = {"op", "track", "staff", "bar", "voice", "beat", "note",
                       # Batch 2-B3
                       "name", "type", "root", "bass", "diagram", "frets", "base_fret",
                       "show_diagram", "show_name", "show_fingering", "barres", "overwrite_notes"}
-_STRUCT_ALLOWED_KEYS = {"op", "track", "staff", "bar", "voice", "beat", "rhythm", "dots",
-                        "index", "count", "first", "last", "bpm", "unit", "label",
-                        "numerator", "denominator", "bar_from", "bar_to",
-                        "accidental_count", "is_major", "transpose_as_sharps",
-                        "bar", "letter", "text", "present"}
-_DOC_STRUCT_OPS = {"add_bars", "remove_bars", "set_tempo", "set_time_signature", "set_key_signature", "set_section"}
+_STRUCT_ALLOWED_KEYS = _CATALOG_STRUCT_KEYS | set(_ANACRUSIS_SPEC["properties"])
+_DOC_STRUCT_OPS = {"add_bars", "remove_bars", "set_tempo", "set_time_signature", "set_key_signature", "set_section",
+                   _ANACRUSIS_OP}
 _RHYTHM_NAMES = ("long", "dwhole", "whole", "half", "quarter", "eighth", "16th",
                  "32nd", "64th", "128th", "256th")
 _NOTE_REQUIRED_OPS = {"set_fret", "set_note", "delete_note", "replace_note"}
@@ -1962,35 +2083,91 @@ def _strip_nested_descriptions(node, level: int = 0):
     return node
 
 
+# Each compact description is a complete instruction, without native implementation detail.
+_COMPACT_DESCRIPTIONS = {
+    "gp8_get_score_summary": "Read score and revision with optional lint.",
+    "gp8_read_bars": "Read 1-based bars. Filter with fields.",
+    "gp8_get_changes": "Diff against an earlier revision snapshot.",
+    "gp8_ping": "Ping the GP8 pipe.",
+    "gp8_list_windows": "List GP8 windows and geometry.",
+    "gp8_dump_actions": "Log Qt actions and shortcuts.",
+    "gp8_dump_tree": "Dump the Qt widget tree.",
+    "gp8_status": "Check GP8 and pipe status.",
+    "gp8_stack_state": "Read undo/redo limits and counts.",
+    "gp8_get_cursor_state": "Read cursor, selection and insert defaults.",
+    "gp8_version_gate": "Check GP8 version and GPCore hash.",
+    "gp8_get_document_state": "Read state and tabs. track and mix_compact=true require include_mix=true.",
+    "gp8_apply_edits": "Guarded edits. See gp8_describe_capability. Pickup via structure_ops [{op:'set_anacrusis',enabled:bool}].",
+    "gp8_undo": "Undo steps or request.",
+    "gp8_redo": "Redo steps.",
+    "gp8_backup": "Back up active .gp.",
+    "gp8_attach": "Attach or activate a tab.",
+    "gp8_open": "Open an isolated .gp copy.",
+    "gp8_reopen": "Reload or close a managed tab.",
+    "gp8_channelstrip_parameter": "Set track ChannelStrip parameter 0-15.",
+    "gp8_effect_parameter": "Set effect parameter. Track -1 targets master.",
+    "gp8_master_volume_pan": "Set master volume or pan.",
+    "gp8_effect_bypass": "Set effect bypass. Track -1 targets master.",
+    "gp8_set_track_meta": "Set track metadata, mix or MIDI.",
+    "gp8_save": "Save. clear_undo clears both stacks on success.",
+    "gp8_get_ui_state": "Read views, playback, stylesheet and transport.",
+    "gp8_set_track_visibility": "Show or hide a track in score views. No undo.",
+    "gp8_set_track_playback_state": "Set Default, Solo or Mute. No undo.",
+    "gp8_transport_control": "Control playback, loop, seek, metronome or countdown.",
+    "gp8_set_view_zoom": "Set zoom or policy. No undo.",
+    "gp8_set_stylesheet": "1+ fields. clear resets. No undo.",
+    "gp8_add_track": "Clone track with empty bars.",
+    "gp8_list_soundbanks": "Find RSE patches.",
+    "gp8_set_track_sound": "Set RSE slot 0-31.",
+    "gp8_export_wav": "Render score, bars or track to WAV.",
+    "gp8_list_capabilities": "Find capability IDs.",
+    "gp8_describe_capability": "Get capability parameters and rules.",
+    "gp8_list_effects": "Find AMOverloud effects.",
+    "gp8_describe_effect": "Get effect parameters and presets.",
+}
+
+
 def compact_tool_schema(tool: dict) -> dict:
     """Return a token-lean copy of a tool declaration without mutating the source."""
     name = tool.get("name", "")
     out = {
         "name": name,
-        "description": _compact_sentence(tool.get("description", ""), 140),
+        "description": _COMPACT_DESCRIPTIONS.get(name) or _compact_sentence(tool.get("description", "")),
     }
-    schema = _strip_nested_descriptions(tool.get("inputSchema") or {}, 0)
+    schema = _strip_nested_descriptions(tool.get("inputSchema") or {})
+    props = schema.get("properties", {})
+    # Keep explicit defaults for document state, save, reopen and stylesheet switches.
+    # Other top-level defaults are documentation only. Leave nested op schemas alone.
+    if name not in ("gp8_get_document_state", "gp8_save", "gp8_reopen", "gp8_set_stylesheet"):
+        for prop in props.values():
+            prop.pop("default", None)
     if name == "gp8_apply_edits":
-        out["description"] = (
-            "Guarded atomic GP8 score write (1 Undo step). Keep op names from enum; "
-            "call gp8_describe_capability for op params; use response_mode='compact' for lean output."
-        )
-        props = schema.get("properties")
-        if isinstance(props, dict):
-            ed_enum = ((((props.get("edits") or {}).get("items") or {}).get("properties") or {}).get("op") or {}).get("enum")
-            st_enum = ((((props.get("structure_ops") or {}).get("items") or {}).get("properties") or {}).get("op") or {}).get("enum")
-            ed_item = {"type": "object", "required": ["op"], "additionalProperties": True}
-            if isinstance(ed_enum, list) and ed_enum:
-                ed_item["properties"] = {"op": {"type": "string", "enum": list(ed_enum)}}
-            st_item = {"type": "object", "required": ["op"], "additionalProperties": True}
-            if isinstance(st_enum, list) and st_enum:
-                st_item["properties"] = {"op": {"type": "string", "enum": list(st_enum)}}
-            props["edits"] = {"type": "array", "maxItems": 200, "items": ed_item}
-            props["structure_ops"] = {"type": "array", "maxItems": 200, "items": st_item}
-    elif name == "gp8_get_score_summary":
-        out["description"] = "Read active GP8 score summary (documentId, revision, bars, tracks). Pass compact=true for lean output."
-    elif name == "gp8_read_bars":
-        out["description"] = "Read score bars (1-based bar_from..bar_to). Pass fields/omit_defaults=true for lean output."
+        # Advertise the catalog enum. Per-op fields remain open and are checked by
+        # the catalog at call time. Preserve both closed structure branches.
+        op = props["edits"]["items"]["properties"]["op"]
+        props["edits"] = {"type": "array", "maxItems": 200,
+                          "items": {"type": "object", "required": ["op"],
+                                    "additionalProperties": True, "properties": {"op": op}}}
+        structure = props["structure_ops"]
+        structure["items"] = _StructureItems(structure["items"])
+    elif name == "gp8_get_document_state":
+        schema.pop("if", None)
+        schema.pop("then", None)
+    elif name == "gp8_set_stylesheet":
+        # The complete enums and at-least-one constraint are available through
+        # gp8_describe_capability and are still enforced by the write handler.
+        schema.pop("anyOf", None)
+        props["document_id"].pop("pattern", None)
+        for field in _STYLESHEET_FIELDS:
+            props[field].pop("enum", None)
+        schema.pop("additionalProperties", None)
+    elif name == "gp8_set_track_sound":
+        # Keep all types, required keys and annotations. The handler checks bounds
+        # and unknown keys even when the compact schema omits them.
+        for prop in props.values():
+            prop.pop("minimum", None)
+            prop.pop("maximum", None)
+        schema.pop("additionalProperties", None)
     out["inputSchema"] = schema
     if "annotations" in tool:
         out["annotations"] = dict(tool["annotations"])

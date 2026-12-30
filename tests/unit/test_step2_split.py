@@ -33,7 +33,7 @@ EXPECTED_NAMES = {
     "gp8_reopen", "gp8_channelstrip_parameter", "gp8_effect_parameter",
     "gp8_master_volume_pan", "gp8_effect_bypass", "gp8_set_track_meta", "gp8_save",
     "gp8_get_ui_state", "gp8_set_track_visibility", "gp8_set_track_playback_state",
-    "gp8_transport_control", "gp8_set_view_zoom", "gp8_add_track", "gp8_list_capabilities",
+    "gp8_transport_control", "gp8_set_view_zoom", "gp8_set_stylesheet", "gp8_add_track", "gp8_list_capabilities",
     "gp8_describe_capability", "gp8_list_effects", "gp8_describe_effect",
     "gp8_list_soundbanks", "gp8_set_track_sound", "gp8_export_wav",
 }
@@ -45,12 +45,12 @@ def _compact_len(obj) -> int:
 
 
 class Step2SplitTests(unittest.TestCase):
-    def test_tools_list_has_all_35_tools(self):
+    def test_tools_list_has_all_39_tools(self):
         resp = S.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
         tools = resp["result"]["tools"]
         names = [t["name"] for t in tools]
-        self.assertEqual(len(names), 38)
-        self.assertEqual(len(set(names)), 38)
+        self.assertEqual(len(names), 39)
+        self.assertEqual(len(set(names)), 39)
         self.assertEqual(set(names), EXPECTED_NAMES)
         for t in tools:
             self.assertIn("inputSchema", t)
@@ -110,8 +110,9 @@ class Step2SplitTests(unittest.TestCase):
 
     def test_instructions_still_clean(self):
         instr = S.SERVER_INSTRUCTIONS
+        self.assertIn("39 tools, 70 implemented capabilities", instr)
         self.assertNotIn("m25-0.8.0", instr)
-        self.assertIn("m25-0.19.2", instr)
+        self.assertIn("m25-0.19.3", instr)
         self.assertIn("set_chord", instr)
 
 

@@ -23,7 +23,7 @@ from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SERVER_NAME = "gp8-m25-mcp"
-SERVER_VERSION = "0.24.2"
+SERVER_VERSION = "0.24.3"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 
@@ -41,13 +41,17 @@ def bind_entry(entry) -> None:
     _ENTRY_MODULE = entry
 
 
-def live_call(name, fallback, *args, **kwargs):
+def live_function(name, fallback):
     ent = _ENTRY_MODULE
     if ent is not None:
         fn = getattr(ent, name, None)
-        if fn is not None and fn is not fallback:
-            return fn(*args, **kwargs)
-    return fallback(*args, **kwargs)
+        if fn is not None:
+            return fn
+    return fallback
+
+
+def live_call(name, fallback, *args, **kwargs):
+    return live_function(name, fallback)(*args, **kwargs)
 
 
 
@@ -121,6 +125,28 @@ _k32.Process32NextW.restype = wintypes.BOOL
 _k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
 _k32.CloseHandle.restype = wintypes.BOOL
 _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32.OpenProcess.restype = wintypes.HANDLE
+_k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_k32.GetProcessTimes.restype = wintypes.BOOL
+_k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+
+_u32 = ctypes.WinDLL("user32", use_last_error=True)
+_EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_u32.EnumWindows.restype = wintypes.BOOL
+_u32.EnumWindows.argtypes = [_EnumWindowsProc, wintypes.LPARAM]
+_u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_u32.IsWindowVisible.restype = wintypes.BOOL
+_u32.IsWindowVisible.argtypes = [wintypes.HWND]
+_u32.GetWindowTextW.restype = ctypes.c_int
+_u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_u32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+_u32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+WM_NULL = 0
+SMTO_ABORTIFHUNG = 0x0002
 
 _WaitNamedPipeW = ctypes.WinDLL("kernel32", use_last_error=True).WaitNamedPipeW
 _WaitNamedPipeW.restype = wintypes.BOOL
@@ -149,6 +175,66 @@ def list_guitarpro_pids() -> list[int]:
     finally:
         _k32.CloseHandle(snap)
     return sorted(pids)
+
+
+def _process_uptime(pid: int) -> float | None:
+    handle = _k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not _k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        # FILETIME counts 100 ns ticks since 1601, time.time() uses the Unix epoch.
+        ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        return max(0.0, time.time() - (ticks - 116444736000000000) / 10_000_000)
+    finally:
+        _k32.CloseHandle(handle)
+
+
+def inspect_guitarpro_process(pid: int, *, listening: bool | None = None) -> dict:
+    """Collect independent, best-effort diagnostics. Never terminate a process."""
+    pid = int(pid)
+    hwnd, title, responding = None, "", None
+
+    @_EnumWindowsProc
+    def visit(window, _):
+        nonlocal hwnd, title
+        owner = wintypes.DWORD()
+        try:
+            _u32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+            if owner.value == pid and _u32.IsWindowVisible(window):
+                hwnd = window
+                buf = ctypes.create_unicode_buffer(1024)
+                _u32.GetWindowTextW(window, buf, len(buf))
+                title = buf.value
+                # Prefer a titled window, but even an untitled splash counts.
+                return not title
+        except OSError:
+            pass
+        return True
+
+    try:
+        _u32.EnumWindows(visit, 0)
+        if hwnd:
+            result = ctypes.c_size_t()
+            responding = bool(_u32.SendMessageTimeoutW(
+                hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 500, ctypes.byref(result)))
+    except OSError:
+        pass
+    try:
+        uptime = _process_uptime(pid)
+    except OSError:
+        uptime = None
+    if listening is None:
+        try:
+            listening = bool(pipe_listening(pid))
+        except OSError:
+            listening = False
+    return {"pid": pid, "pipe": pipe_name(pid), "pipe_listening": listening,
+            "has_visible_window": bool(hwnd), "window_title": title,
+            "responding": responding, "uptime_sec": uptime,
+            "likely_zombie": not listening and not hwnd and (uptime is None or uptime >= 20.0)}
 
 
 
@@ -296,6 +382,28 @@ _DEFAULT_PIPE_CLIENT = Gp8PipeClient()
 def pipe_call(pid: int, command: str, timeout: float = DEFAULT_PIPE_TIMEOUT) -> dict:
     """Run one pipe command with an overall wall-clock timeout (globally serial)."""
     return _DEFAULT_PIPE_CLIENT.call(pid, command, timeout)
+
+
+def flags_rejected(reply, command: str) -> bool:
+    """Distinguish an unsupported syntax from a real document guard failure."""
+    if not isinstance(reply, dict) or reply.get("ok") is not False:
+        return False
+    if reply.get("error") == "invalid_argument":
+        return True
+    # Pre-0.19.3 readers compared the entire argument tail to the active ID.
+    # Only the exact echoed tail proves that the flags were parsed as part of it.
+    verb, _, tail = command.partition(" ")
+    echo = {"doc_state": "requestedDocumentId", "score_summary": "expected"}.get(verb)
+    return (echo is not None and " " in tail and reply.get("error") == "document_id_mismatch"
+            and reply.get(echo) == tail)
+
+
+def pipe_call_compat(pid: int, command: str, timeout: float, legacy_command: str | None = None) -> dict:
+    """Retry only explicit flag rejections. Never replay a timeout or partial write."""
+    reply = live_call("pipe_call", pipe_call, pid, command, timeout)
+    if legacy_command and legacy_command != command and flags_rejected(reply, command):
+        return live_call("pipe_call", pipe_call, pid, legacy_command, timeout)
+    return reply
 
 
 def _pipe_call_locked(pid: int, command: str, timeout: float = DEFAULT_PIPE_TIMEOUT) -> dict:
