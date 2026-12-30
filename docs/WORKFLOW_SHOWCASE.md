@@ -37,10 +37,11 @@
       - 吉他与键盘审谱员
         │  审谱子代理输出 gp8-compact-patches-1.0 紧凑补丁（输出 Token -60%~83%），经 patch_compiler.py 编译
         ▼
-【3. GP8 MCP 制谱与验收层 —— v0.24.2+（精简模式 + C++ 局部增量快照）】
-  • 启动推荐 --compact-schema --toolset core（工具菜单 -79%，38 工具仍全放行）
-  • 正式执行器 gp8_batch_runner.py 托管写入（response_mode="compact"、持久化日志、首错即停、动态 Undo 检查点）
-  • 1~2 秒单轨/局部区间无头 WAV 导出（gp8_export_wav，零污染原谱 Solo/Mute）
+【3. GP8 MCP 制谱与验收层 —— v0.24.3（单窗多标签 + 原生精简 + 局部快照）】
+  • 推荐启动 --compact-schema --toolset core（菜单仅 13.2 KB / ~3.3k tokens，39 工具全放行）
+  • 同窗多标签（new_tab=true）、gp8_save(clear_undo=true) 保存清 69 步撤销栈免重启、include_lint 体检、gp8_set_stylesheet 原地改样式
+  • 正式执行器 gp8_batch_runner.py 托管写入（response_mode="compact" ~250 tokens、局部快照 2.5 ms、首错即停）
+  • 1~3 秒单轨/局部区间无头 WAV 导出（gp8_export_wav，零污染原谱 Solo/Mute）
         │  单进程有界缓存批量 CQT 对比（mir_probe.py compare-batch，提速 ~6×，自动检出漏音/多音/截断）
         ▼
 【4. 人耳 + DAW A/B 终听层 —— 最后 10~15%】

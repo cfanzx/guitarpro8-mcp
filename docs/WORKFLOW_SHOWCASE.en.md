@@ -37,10 +37,11 @@ Reference Audio Stems (+ Full Mix)
       - Guitar & Keys Auditor
         │  Auditors output gp8-compact-patches-1.0 (-60%–83% output tokens), compiled via patch_compiler.py
         ▼
-[3. GP8 MCP Layer — v0.24.2+ (Compact Mode + C++ Partial Snapshot)]
-  • Launch with --compact-schema --toolset core (-79% tools/list; all 38 tools remain callable)
-  • Formal gp8_batch_runner.py execution (response_mode="compact", journal, stop-on-first-error, dynamic Undo checkpoints)
-  • 1–2s isolated single-track / bar-range headless WAV export (gp8_export_wav)
+[3. GP8 MCP Layer — v0.24.3 (Single-Window Tabs + Native Compact + Partial Snapshot)]
+  • Launch with --compact-schema --toolset core (~13.2 KB / ~3.3k tokens menu; all 39 tools callable)
+  • Single-window tabs (new_tab=true), gp8_save(clear_undo=true) to reset the 69-step stack without restarting, include_lint checks & live gp8_set_stylesheet
+  • Formal gp8_batch_runner.py execution (response_mode="compact" ~250 tokens, 2.5 ms partial snapshot, stop-on-first-error)
+  • 1–3s isolated single-track / bar-range headless WAV export (gp8_export_wav)
         │  Single-process cached batch CQT comparison (mir_probe.py compare-batch, ~6× faster, flags missing/extra/truncated bars)
         ▼
 [4. Human Ear + DAW A/B Layer — Final 10–15%]

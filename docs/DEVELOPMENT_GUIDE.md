@@ -1,18 +1,17 @@
 # Guitar Pro 8 MCP — 开发、提交、脱敏规范与路线图
 
-> **当前基线**：`v0.24.0` / Native DLL `m25-0.19.0` / Capability Catalog `1.14.0`（Commit `180d7f1`，Tag `v0.24.0`）  
-> **配套导航**：[docs/CODE_MAP.md](CODE_MAP.md)（大文件行号索引与静音测试命令） | [docs/FILE_INDEX.md](FILE_INDEX.md)（全仓已开发文件总索引）
+> **当前基线**：`v0.24.3` / Native DLL `m25-0.19.3` / Capability Catalog `1.14.0`（Tag `v0.24.3`）  
+> **配套导航**：[docs/CODE_MAP.md](CODE_MAP.md)（大文件行号索引与静音测试命令） | [docs/FILE_INDEX.md](FILE_INDEX.md)（全仓已开发文件总索引） | [docs/ARCHITECTURE.md](ARCHITECTURE.md)（架构与性能路线）
 
 ---
 
 ## 一、当前代码开发情况与架构梳理
 
-### 1.1 现状总览（截至 `v0.24.0`）
-- **版本与历史**：已完成公开前脱敏并重建单提交干净历史（`master` @ `180d7f1`，共 **61 个已跟踪文件**），已推送 `origin/master` 与 Tag `v0.24.0`。
-- **能力规模**：
-  - **69 项已实现能力 / 0 planned**（`61` edit ops + `8` structure ops）；
-  - **38 个 MCP 工具**（含 Track A 合批修复、Track B 12 项演奏技巧全量落地、Track C 音色库列举/切换 + 无弹窗 WAV 导出）；
-  - **全量回归**：离线 5 套单测全绿（`check_catalog` 0 err/0 warn、`test_catalog` 56/56、`test_effects_catalog` 24/24、`test_step1_fixes` 8/8、`test_step2_split` 5/5），真机回归 40/40 PASS（Track A 17 + Track B 16 + Track C 7），0 残留 `GuitarPro` 进程。
+### 1.1 现状总览（截至 `v0.24.3`）
+- **版本与能力规模**：
+  - **70 项已实现能力 / 0 planned**（`61` edit ops + `8` structure ops + `1` 独立样式热改工具 `gp8_set_stylesheet`）；
+  - **39 个 MCP 工具**（含单窗多标签 `new_tab`/`same_window`/`close_only`、多音色槽效果器读写、`save(clear_undo=true)`、`score_summary(include_lint=true)`、Track A/B/C 与无弹窗单轨/区间 WAV 导出）；
+  - **全量回归**：`check_catalog.py` 0 error / 0 warning，`catalog` **83/83**，`tests/unit` **110/110**（含脱敏守卫与 `v0.24.3` 专项单测），真机回归 **52/52 PASS**（新能力 11 + Track A 17 + Track B 16 + Track C 8），0 残留 `GuitarPro` 进程。
 
 ### 1.2 三层架构与文件分布
 
@@ -20,33 +19,35 @@
 [AI Agent / Client]
         │  HTTP JSON-RPC (/mcp)
         ▼
-[MCP Server 层: mcp/ (8 files, ~4.9k LOC)]
-  gp8_mcp_server.py (入口) -> gp8_tool_schemas.py (38 tools)
+[MCP Server 层: mcp/ + scripts/ (~6.5k LOC)]
+  gp8_mcp_server.py (入口) -> gp8_tool_schemas.py (39 tools, compact_core 13.2 KB)
   -> gp8_handlers_score.py / gp8_handlers_mix_ui.py / gp8_lifecycle.py
-  -> gp8_transport.py (Named Pipe 通信)
-        │  Windows Named Pipe
+  -> gp8_transport.py (Named Pipe 通信 + Win32 僵尸体检)
+        │  Windows Named Pipe (支持合并 doc_state / 原生 compact / lite / lint)
         ▼
-[Native DLL 层: src/ (5 files, ~17.4k LOC)]
-  Gp8HandM25.cpp (主控/规划/执行/校验/管道)
-  + slices/gp8_rva_8_1_5_31.h    (GP 8.1.5.31 RVA 与动态路径)
-  + slices/gp8_snapshot_diff.inl (rev3 快照与写后 diff 校验)
-  + slices/gp8_mix_rse.inl       (混音器/RSE 音色/无头 WAV 导出)
-  + slices/gp8_ui_window.inl     (窗口与 UI 隔离)
+[Native DLL 层: src/ (8 files, ~19.1k LOC)]
+  Gp8HandM25.cpp (主控/规划/执行/校验/原生 score_summary/管道)
+  + slices/gp8_rva_8_1_5_31.h    (GP 8.1.5.31 统一 RVA 与动态路径)
+  + slices/gp8_snapshot_diff.inl (rev3 快照、局部增量快照与 diff 校验)
+  + slices/gp8_documents.inl     (单窗多标签枚举、原生切页与无弹窗关闭)
+  + slices/gp8_save_undo.inl     (复合 doc_state 与 save clear_undo)
+  + slices/gp8_mix_rse.inl       (多音色槽混音/RSE 音色/无头 WAV 导出)
+  + slices/gp8_stylesheet.inl    (5 项样式原地热改与 no-op 快返)
+  + slices/gp8_ui_window.inl     (窗口与 UI 隔离、样式回显)
         │  进程内 Qt5 + GPCore/GPRSE 调用
         ▼
 [Guitar Pro 8.1.5.31 x64]
 
-[能力注册与校验层: catalog/ (31 files)]
-  capabilities.registry.json (69 能力真源 + DLL/MCP SHA256 基线)
+[能力注册与校验层: catalog/]
+  capabilities.registry.json (70 能力真源 + DLL/MCP SHA256 基线)
   amoverloud-effects-catalog.json (效果器目录)
   check_catalog.py / test_catalog.py / test_effects_catalog.py
 ```
 
-### 1.3 当前盘点出的 4 个技术债 / 隐患
-1. **单文件体量过大**：`src/Gp8HandM25.cpp` 已达 **11,431 行（553 KB）**、`src/slices/gp8_snapshot_diff.inl` 达 **3,609 行**，开发定位和 AI 读写上下文成本高。
-2. **`build.bat` 仍含本机绝对路径**：`VCVARS` 与 `QTBASE` 目前硬编码为特定驱动器路径，换机器编译需手动修改（应支持 `GP8_VCVARS` / `GP8_QTBASE` 环境变量覆盖）。
-3. **`.gitignore` 尚未拦截交接单**：根目录的 `HANDOFF-*.md`、`RELEASE-HANDOFF-*.md` 处于未跟踪状态（内含本机工作路径），若误执行 `git add -A` 有重新泄密风险。
-4. **版本号绑定单一 GP8 小版本**：目前 RVA 固定针对 `Guitar Pro 8.1.5.31 x64`（F17 版本门禁保护，避免误注入崩溃，但升级 GP8 后需重扫 RVA）。
+### 1.3 当前技术债与演进状态
+1. **已解决（`v0.24.1`–`v0.24.3`）**：`build.bat` 已参数化 `GP8_VCVARS`/`GP8_QTBASE`；`.gitignore` 与 `test_sanitize_guard.py` 已拦截交接单与本地路径；已拆出 `gp8_documents.inl`、`gp8_save_undo.inl`、`gp8_stylesheet.inl` 三个切片并收敛 `gp8_mix_rse.inl` 全部 RVA。
+2. **主文件体量仍偏大**：`src/Gp8HandM25.cpp` 中 `apply_edits` 的规划/执行/校验仍在单文件内（11,768 行），开发期请严格按 [CODE_MAP.md](CODE_MAP.md) 行号局部读取。
+3. **版本号绑定单一 GP8 小版本**：RVA 固定针对 `Guitar Pro 8.1.5.31 x64`（F17 版本门禁保护，避免误注入崩溃，升级宿主版本后需重扫 RVA）。
 
 ---
 

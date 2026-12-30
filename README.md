@@ -15,9 +15,9 @@
 
 **让任意支持 MCP（Model Context Protocol）的 AI Agent 直接读写 Guitar Pro 8 乐谱、施加全套演奏技巧、调整 RSE 音色与效果器，并无弹窗导出 WAV 音频。**
 
-> **English Quick Links**: Native Guitar Pro 8 MCP server (`v0.24.3` / `m25-0.19.3`, zero GUI clicking, 39 tools, 70 capabilities, single-window tabs & live stylesheet editing, token-lean mode `-80%–97%`, `doc_state lite` `23×` faster) — [English Companion Skill](skills/gp8-transcription/SKILL.en.md) · [English Workflow Showcase](docs/WORKFLOW_SHOWCASE.en.md) · [Architecture & Roadmap](docs/ARCHITECTURE.md)
+> **English Quick Links**: Native Guitar Pro 8 MCP server (`v0.24.3` / `m25-0.19.3`) — direct in-process `GPCore`/`GPRSE` control, 39 MCP tools, 70 score/style/RSE operations, single-window multi-tab workflow, headless WAV export, ~3.3k-token tool menu & millisecond response — [English Companion Skill](skills/gp8-transcription/SKILL.en.md) · [English Workflow Showcase](docs/WORKFLOW_SHOWCASE.en.md) · [Architecture & Roadmap](docs/ARCHITECTURE.md)
 
-不同于脆弱的模拟键鼠脚本，本项目通过进程内 C++17 处理器（`Gp8HandM25.dll`）直接调用 Guitar Pro 8 的原生 `GPCore` 与 `GPRSE` 接口，经由 Windows Named Pipe 桥接到标准 **MCP Streamable HTTP** 服务端。所有写谱操作均进入 GP8 原生 Undo 栈，默认在工作副本中安全隔离执行，绝不破坏你的原稿。
+本项目通过进程内 C++17 原生处理器（`Gp8HandM25.dll`）直接接入 Guitar Pro 8 的 `GPCore` 与 `GPRSE` 内部引擎，经由 Windows Named Pipe 桥接到标准 **MCP Streamable HTTP** 服务端。无需界面点击、不抢占键鼠焦点，所有写谱操作均写入 GP8 原生 Undo 栈，并默认在独立工作副本中隔离执行，零风险保护原稿。
 
 > **通用客户端兼容**：遵循标准 MCP JSON-RPC 2.0 over Streamable HTTP（支持协议版本 `2025-06-18` / `2025-03-26` / `2024-11-05`），不绑定特定客户端，**Claude Code、Cursor、Windsurf、Codex、Antigravity** 或任意自研 MCP 客户端均可直接连接。
 
@@ -29,26 +29,27 @@
   <img src="docs/assets/architecture.jpg" alt="Guitar Pro 8 MCP Architecture" width="100%" />
 </p>
 
-核心设计原则：
-- **零键鼠模拟（Zero GUI Clicking）**：直接驱动 `GPCore.dll` / `GPRSE.dll` 原生对象模型，在 Qt GUI 线程安全执行，不抢焦点、不依赖窗口坐标。
-- **原子批处理 + 原生撤销（Atomic Macro + Native Undo）**：单次 `gp8_apply_edits` 可合并多条结构/音符/奏法编辑为一个原生 `CommandStack` 宏（1 步 `Ctrl+Z` 完整回退），并返回 `undo_remaining` 预警。
-- **低 Token 与原生高性能（`v0.24.2`–`v0.24.3`）**：可选 `--compact-schema --toolset core` 启动（菜单由 `66.4 KB` 降至 `13.2 KB`、减重 80.1%，39 工具仍全放行）；`gp8_get_document_state` 合并单次 IPC 并支持 `compact`/`mix_compact`/`lite`（前检 **1.0 ms，提速 23×**）；`gp8_get_score_summary` 与 `gp8_apply_edits` 原生 C++ `compact` 直出（省流 **93%–97%**），写后局部增量快照 **2.5 ms（提速 4.9×）** 且与全量 `rev3` 哈希逐位一致。
-- **单窗多标签与热改能力（`v0.24.3` 新增）**：支持 `gp8_open(new_tab=true)` 同窗开新标签、`gp8_reopen(same_window=true, close_only=...)` 无弹窗关闭/同窗重开、原生同步切页、`gp8_save(clear_undo=true)` 保存后清空 69 步撤销栈、`Track::sounds()` 多音色槽效果器读写、以及 `gp8_set_stylesheet` 原地热改 5 项样式并自动重绘标脏。
-- **工作副本隔离与安全门禁（Fail-Closed Safety）**：`gp8_open` 默认复制工作副本打开，保护源文件；`gp8_status` 内置僵尸进程健康体检；版本/哈希门禁（`gp8_version_gate`）锁定目标 `GuitarPro.exe 8.1.5.31`；混音自动化冲突与高危清空操作均需显式确认。
-- **单一事实来源（SSOT Capability Catalog）**：`catalog/capabilities.registry.json` 与 `catalog/amoverloud-effects-catalog.json` 驱动参数校验与自发现工具，Agent 可随时查询每个操作的参数契约与示例。
+核心功能与优势：
+- **进程内原生驱动，毫秒级响应**：直接调用 `GPCore.dll` / `GPRSE.dll` 原生对象模型并在 Qt GUI 线程安全执行，不依赖窗口坐标、不抢占键鼠焦点，核心读、写与校验均在毫秒级完成。
+- **单窗多标签与完整事务闭环**：支持 `gp8_open(new_tab=true)` 同窗打开多份工作副本、原生同步切页与 `gp8_reopen(same_window=true, close_only=...)` 无弹窗关闭/重开；单次批写合入 1 步原生 `Ctrl+Z` 宏，`gp8_save(clear_undo=true)` 可在保存后清空 69 步撤销栈，长任务无需反复重启 GP8。
+- **全链路乐谱 + 混音 + 样式 + 无头音频导出**：覆盖 70 项谱面与样式能力（推弦/滑音/泛音/摇把/鼓轨/7 种多拍 Pattern、5 项样式 `gp8_set_stylesheet` 原地热改、自动谱面体检 `include_lint`）、多音色槽 RSE 效果器读写，以及 1–3 秒单轨/区间无弹窗 WAV 渲染。
+- **原稿零风险与多重门禁（Fail-Closed）**：默认在 `%TEMP%` 复制工作副本隔离编辑，绝不覆写原稿；内置 GP8 `8.1.5.31` 版本门禁、`gp8_status` 僵尸进程体检、乐观锁 `revision` 校验与写后逐字段回读自愈回滚。
+- **极低上下文开销，适合长曲目多轮作业**：工具菜单仅约 **3.3k tokens**，读取百小节多轨总览约 **1.7k tokens**，单次批量写谱回执仅约 **250 tokens**，长会话也能稳定运行。
 
-### `v0.24.3` 实测省流与提速亮点（100% 向后兼容）
+### 实测响应速度与 Token 开销
 
-| 维度 | 默认全量 / 旧路径 | 开启精简 / 原生优化后 | 实测收益 |
-|---|---:|---:|:---:|
-| **工具菜单 (`tools/list`)** | 66.4 KB（39 工具） | **13.2 KB**（`--compact-schema --toolset core`，39 工具仍全可调） | **-80.1%** |
-| **总览+体检 (`gp8_get_score_summary`)** | 100.8 KB（111 小节 9 轨） | **6.9 KB**（C++ 原生 `compact=true, include_lint=true`） | **-93.1%** |
-| **读小节 (`gp8_read_bars`)** | 40.2 KB | **2.7 KB**（`fields` + `omit_defaults=true`） | **-93.3%** |
-| **写谱 (`gp8_apply_edits`)** | 5.0–466 KB | **0.8–1.3 KB**（C++ 原生 `response_mode="compact"`，失败仍返全量报错） | **-73% ~ -97%** |
-| **状态/混音/标签 (`gp8_get_document_state`)** | 3 次串行 Pipe + 全量参数 | **1 次合并 IPC**（原生 `compact` / `mix_compact` / `tabs_compact`） | **3→1 IPC · `lite` 23×** |
-| **样式热改 (`gp8_set_stylesheet`)** | 475 B / 245.8 ms | **304 B**（`compact=true`）/ **50.5 ms**（no-op 快返） | **-35.8% · 4.9×** |
-| **写后快照耗时（C++ DLL）** | 12.2 ms（全曲） | **2.5 ms**（安全局部增量快照，与全量 `rev3` 逐位一致） | **4.9× 提速** |
-| **配套扒谱离线链** | 逐轨启停 / 展开补丁 | `gp8-compact-patches-1.0` + `gp8_batch_runner.py` + `mir_probe.py compare-batch`/`probe-batch` | **补丁 -83% · 对比 6.2×** |
+> 以下数据实测于 **111 小节、9 轨多音色槽真实工程**（Guitar Pro `8.1.5.31` x64，Windows 11，开启推荐紧凑参数；Token 按 JSON 约 `4 bytes ≈ 1 token` 估算）。
+
+| 典型操作 | 实测响应耗时 | 单次载荷大小 | 约合 Token 消耗 | 调用方式与能力说明 |
+|---|---:|---:|---:|---|
+| **加载工具菜单 (`tools/list`)** | `< 2 ms` | `13.2 KB` | **~3.3k tokens** | 启动传 `--compact-schema --toolset core`，全部 39 个工具均可直接调用 |
+| **整曲总览 + 谱面体检** | **`29 ms`** | `6.9 KB` | **~1.7k tokens** | `gp8_get_score_summary(compact=true, include_lint=true)`，直出变化点与 5 类体检 |
+| **按需读取多小节乐谱细节** | `< 15 ms` | `2.7 KB` | **~700 tokens** | `gp8_read_bars(..., fields=[...], omit_defaults=true)`，按模块读取并跳过空声部 |
+| **批量写谱提交 + 回读校验** | **`2.5 ms`**（快照） | `0.8–1.3 KB` | **~250 tokens** | `gp8_apply_edits(..., response_mode="compact")`，仅重扫改动区间，报错时自动返全量明细 |
+| **状态 / 9 轨混音 / 标签一次读取** | **`30 ms`** | `4.9 KB` | **~1.2k tokens** | `gp8_get_document_state(include_mix=true, include_tabs=true, compact=true)`（单次请求） |
+| **轻量状态前检 (`doc_state lite`)** | **`1.0 ms`** | `572 B` | **~145 tokens** | 写入前脏状态、绑定路径与混音守卫快速核查 |
+| **乐谱样式原地热改** | **`50–220 ms`** | `304 B` | **~75 tokens** | `gp8_set_stylesheet(..., compact=true)`，原地改 5 项样式（无变更 `50 ms` / 重绘 `~220 ms`） |
+| **单轨 / 区间无弹窗 WAV 导出** | **`1–3 s`** | `< 1 KB` | **~200 tokens** | `gp8_export_wav`，直出 44.1 kHz 立体声 WAV，不修改原谱 Solo/Mute 状态 |
 
 ---
 
@@ -86,7 +87,7 @@
 
 ### 前置要求
 - **操作系统**：Windows 10 / 11（x64）
-- **Guitar Pro**：正版 Guitar Pro **`8.1.5.31`**（x64）。本仓库不包含 `GuitarPro.exe` 或其他宿主文件；开始前请先保存并关闭已运行的 Guitar Pro 8（`gp8_open` 遇到已有实例会拒绝启动，不会结束你的窗口）。
+- **Guitar Pro**：正版 Guitar Pro **`8.1.5.31`**（x64）。本仓库不包含 `GuitarPro.exe` 或其他宿主文件；首次启动前请先保存并关闭手动打开的 Guitar Pro 8（`gp8_open` 默认不会强行接管未托管窗口；已由 MCP 启动的窗口可直接用 `gp8_open(new_tab=true)` 同窗打开新标签）。
 - **Python**：Python 3.10+（仅需标准库，无第三方依赖）
 - **原生处理器 DLL**：从本仓库的 **`v0.24.3` GitHub Release** 下载预编译的 `Gp8HandM25.dll`（`m25-0.19.3`），放到仓库根目录；或按下文自行编译。该 DLL 动态链接 Qt 5.15（`Qt5Core` / `Qt5Gui` / `Qt5Widgets`），本仓库**不含** Guitar Pro 宿主、Qt 源码或 Qt 二进制。
 - **编译环境（可选，仅自行编译 DLL 时需要）**：Visual Studio 2022（MSVC x64 工具链）及 Qt 5.15.3 的 QtCore / QtGui / QtWidgets 头文件与导入库（LGPLv3/GPLv3）。`build.bat` 优先通过 `GP8_VCVARS`（未设置时尝试 `vswhere.exe` 自动定位 `vcvars64.bat`）与 `GP8_QTBASE`（指向 Qt 5.15.3 `qtbase` 源码目录）定位构建依赖，并要求仓库根目录的 `work\` 下存在 `Qt5Core.lib`、`Qt5Gui.lib`、`Qt5Widgets.lib`（`work/` 不在仓库内）。
@@ -105,25 +106,24 @@ cmd /c build.bat
 ### 2. 启动 MCP 服务端
 
 ```powershell
-# 方式一：默认全量模式（39 工具完整 Schema，100% 向后兼容）
-python mcp\gp8_mcp_server.py --port 53125
-
-# 方式二：推荐低 Token 模式（工具菜单由 66.4 KB 降至 13.2 KB，仍兼容直调全部 39 工具）
+# 方式一（推荐）：低上下文模式（工具菜单 13.2 KB / ~3.3k tokens，全部 39 工具均可调用）
 python mcp\gp8_mcp_server.py --port 53125 --compact-schema --toolset core
 
-# 方式三：使用 PowerShell 后台脚本启动（可通过 GP8_PYTHON 指定解释器）
+# 方式二：使用 PowerShell 后台常驻启动（可通过 GP8_PYTHON 指定解释器）
 powershell -ExecutionPolicy Bypass -File mcp\start-mcp-server.ps1 -Port 53125 -CompactSchema -Toolset core
+
+# 方式三：完整 Schema 模式（在 tools/list 中展开全部 39 个工具的详尽字段说明）
+python mcp\gp8_mcp_server.py --port 53125
 ```
 
-> **Token 瘦身可选参数（100% 向后兼容，默认保持完整输出）**：
-> - **服务端启动开关**：`--compact-schema`（`GP8_MCP_COMPACT_SCHEMA=1`）折叠冗长字段说明并保留 `gp8_apply_edits` 全部 61+8 操作名枚举；`--toolset core`（`GP8_MCP_TOOLSET=core`）在 `tools/list` 仅展示 20 个高频核心工具（外部脚本直调其余 19 个工具仍照常放行）。
-> - **读写接口省流参数**：
->   - `gp8_get_score_summary(compact=true, include_lint=true)`：C++ 原生直出变化点 `masterBarChanges`、精简音轨字段与 5 类谱面体检警告（~100 KB → ~6.9 KB，含旧 DLL 自动降级）；
->   - `gp8_get_document_state(include_mix=true, include_tabs=true, compact=true)`：合并为 1 次 GUI 调度，支持 `mix_compact`（效果器省 `params[]` 改 `paramCount`）与 `tabs_compact`；
->   - `gp8_read_bars(..., fields=["rhythm","notes","techniques"], omit_defaults=true)`：按模块投影并剔除空声部与默认零/假值（约缩减 75%–93%）；
->   - `gp8_apply_edits(..., response_mode="compact")`：C++ 侧原生跳过拼装大块 diff/readback/edit_results（约缩减 95%+，配合局部增量快照提速且保持 `rev3` 哈希一致），**失败时自动返回完整报错**；
->   - `gp8_save(..., clear_undo=true, compact=true)` 与 `gp8_set_stylesheet(..., compact=true)`：保存清撤销栈或样式热改的精简返回；
->   - `gp8_list_capabilities(compact=true)` / `gp8_describe_capability(id=..., compact=true)` / `gp8_list_effects(compact=true)` / `gp8_describe_effect(..., compact=true)`：精简目录与参数查询（消除双倍嵌套副本，约缩减 65%–90%）。
+> **推荐的紧凑参数用法（适合长曲目 AI 会话，控制上下文体积）**：
+> - **启动参数**：`--compact-schema`（`GP8_MCP_COMPACT_SCHEMA=1`）折叠冗长字段说明并保留全部 61+8 写谱操作枚举；`--toolset core`（`GP8_MCP_TOOLSET=core`）在工具菜单中呈现 20 个高频核心工具，其余 19 个工具按名称仍可直接调用。
+> - **高频接口紧凑选项**：
+>   - `gp8_get_score_summary(compact=true, include_lint=true)`：按小节变化点输出曲式总览、精简轨信息与 5 类谱面体检（百小节多轨约 `6.9 KB` / `~1.7k tokens`）；
+>   - `gp8_get_document_state(include_mix=true, include_tabs=true, compact=true)`：单次请求同时返回文档状态、精简混音（含 `paramCount`）与标签页列表（约 `4.9 KB` / `~1.2k tokens`）；
+>   - `gp8_read_bars(..., fields=["rhythm","notes","techniques"], omit_defaults=true)`：按所需模块读取并跳过空声部与默认值（约 `2.7 KB` / `~700 tokens`）；
+>   - `gp8_apply_edits(..., response_mode="compact")`：返回修订号、Undo 余量、备份校验与警告摘要（约 `~1 KB` / `~250 tokens`），**失败时自动返回完整诊断明细**；
+>   - `gp8_save(..., clear_undo=true, compact=true)`、`gp8_set_stylesheet(..., compact=true)` 与目录查询工具（`gp8_list_capabilities` / `gp8_describe_capability` / `gp8_list_effects` / `gp8_describe_effect` 的 `compact=true`）：均支持直接输出紧凑结果。
 
 ### 3. 在你的 MCP 客户端中配置
 
@@ -145,7 +145,7 @@ powershell -ExecutionPolicy Bypass -File mcp\start-mcp-server.ps1 -Port 53125 -C
 
 > 所有工具的参数以 MCP `tools/list` 返回的完整 `inputSchema` 为准；本页示例列出最小必填参数，尖括号 `<...>` 的值来自前一步响应。`gp8_apply_edits` 支持的 op 与字段请用 `gp8_list_capabilities` / `gp8_describe_capability` 查询，音色用 `gp8_list_soundbanks` 查询，效果器用 `gp8_list_effects` / `gp8_describe_effect` 查询。
 
-1. 先关闭已运行的 Guitar Pro 8，再调用 `gp8_open(path="C:\\Music\\song.gp")`：`path` 必须是已存在的 `.gp` 文件，建议传绝对路径（相对路径按 MCP 服务进程的工作目录解析；后台启动脚本的工作目录是 `mcp\`）。`gp8_open` 会把源文件复制为工作副本（位于 `%TEMP%\gp8-m25-...`）再启动 Guitar Pro 8 并加载处理器；响应里的 `documentId` 即后续调用所需的 `document_id`（字段名由 `documentId` 转为 `document_id`），同时返回 `sourcePath`（原稿）以及 `workingCopyPath` / `savePath`（工作副本与保存目标）。
+1. 打开乐谱：调用 `gp8_open(path="C:\\Music\\song.gp")`（首次启动前请先关闭手动打开的 GP8；若已有 MCP 托管窗口运行中，传 `new_tab=true` 即可在同窗开新标签，无需重启）。`gp8_open` 会把源文件复制为工作副本（位于 `%TEMP%\gp8-m25-...`）再打开并加载处理器；响应里的 `documentId` 即后续调用所需的 `document_id`，同时返回 `sourcePath`（原稿）以及 `workingCopyPath` / `savePath`（工作副本与保存目标）。多标签间可用 `gp8_attach(document_id=...)` 原生切页，或用 `gp8_reopen(document_id=..., same_window=true)` 同窗无弹窗重开/关闭。
 2. 读取：`gp8_get_score_summary(document_id="<documentId>")`；按小节读取需给出 1-based 闭区间 `bar_from`、`bar_to`，例如 `gp8_read_bars(document_id="<documentId>", bar_from=1, bar_to=4)`（`track_ids` 可省略表示全部轨道）。
 3. 写入：`gp8_apply_edits` 的必填参数为 `document_id`、`expected_revision`（取读取响应中的当前 `revision`）、`target_scope`（至少包含 1-based `bar_from`、`bar_to`）和 `request_id`（非空、无空白、≤128 字符），并须提供 `edits` 或 `structure_ops` 之一；具体 `op`、字段与约束以 `tools/list`、`gp8_list_capabilities`、`gp8_describe_capability` 为准。`gp8_undo(document_id="<documentId>")` 可撤销最近一步；如需整请求回滚，传 `gp8_undo(document_id="<documentId>", request_id="<request_id>")`。
 4. 音色与效果器：先用 `gp8_list_soundbanks()` 查可用音色及 `patch_id`，再用 `gp8_set_track_sound(document_id="<documentId>", track=0, patch_id="<patch_id>")` 切换；效果器参数用 `gp8_list_effects` / `gp8_describe_effect` 查询后传给 `gp8_effect_parameter`。
@@ -155,8 +155,8 @@ powershell -ExecutionPolicy Bypass -File mcp\start-mcp-server.ps1 -Port 53125 -C
 ### 5. 官方配套扒谱 / 审谱 Skill 与实战分享（低 Token 闭环工作流）
 
 仓库内置开箱即用的配套 Skill（[中文 SKILL.md](skills/gp8-transcription/SKILL.md) | [English SKILL.en.md](skills/gp8-transcription/SKILL.en.md)），并附有 9 轨 98 小节真实曲目的个人工作流分享与开源项目致谢（[中文实战案例](docs/WORKFLOW_SHOWCASE.md) | [English Showcase](docs/WORKFLOW_SHOWCASE.en.md)）：
-- **纯标准库脚本**：[build_audit_slice.py](skills/gp8-transcription/scripts/build_audit_slice.py)（XML 紧凑切片，支持双谱表 `--staff`）、[patch_compiler.py](skills/gp8-transcription/scripts/patch_compiler.py)（原生支持 `gp8-compact-patches-1.0` 无损紧凑补丁，缩减 60%–83% 输出 Token）、[gp8_batch_runner.py](skills/gp8-transcription/scripts/gp8_batch_runner.py)（整计划预检、持久化日志、首错即停、动态 Undo 检查点与原稿 SHA256 守卫，默认 `compact` 模式且兼容旧版服务端自动降级）；
-- **可选声学探针**：[mir_probe.py](skills/gp8-transcription/scripts/mir_probe.py)（`compare-batch` 有界 CQT 缓存提速 ~6×、`probe-batch` 单进程模型复用提速 3×–5×，默认紧凑 JSON 输出，自动检出漏音/多音/截断，依赖见 [requirements-mir.txt](skills/gp8-transcription/requirements-mir.txt)）。
+- **纯标准库脚本**：[build_audit_slice.py](skills/gp8-transcription/scripts/build_audit_slice.py)（XML 紧凑切片，支持双谱表 `--staff`）、[patch_compiler.py](skills/gp8-transcription/scripts/patch_compiler.py)（原生支持 `gp8-compact-patches-1.0` 无损紧凑补丁格式）、[gp8_batch_runner.py](skills/gp8-transcription/scripts/gp8_batch_runner.py)（整计划预检、持久化日志、首错即停、动态 Undo 检查点与原稿 SHA256 守卫）；
+- **可选声学探针**：[mir_probe.py](skills/gp8-transcription/scripts/mir_probe.py)（`compare-batch` 有界 CQT 缓存批量声学比对、`probe-batch` 单进程 GPU 模型复用，紧凑 JSON 输出并自动检出漏音/多音/截断，依赖见 [requirements-mir.txt](skills/gp8-transcription/requirements-mir.txt)）。
 
 ---
 
